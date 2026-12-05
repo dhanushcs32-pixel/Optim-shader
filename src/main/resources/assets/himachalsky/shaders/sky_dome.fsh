@@ -183,28 +183,31 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
     vec2 cell = floor(startXZ / cellSize);
 
     vec2 stepDir = vec2(rd.x >= 0.0 ? 1.0 : -1.0, rd.z >= 0.0 ? 1.0 : -1.0);
-    vec2 invRdXZ = 1.0 / vec2(
-        abs(rd.x) > 1e-5 ? rd.x : stepDir.x * 1e-5,
-        abs(rd.z) > 1e-5 ? rd.z : stepDir.y * 1e-5
-    );
-    vec2 tDelta = abs(cellSize * invRdXZ);
+    bool hasX = abs(rd.x) > 1e-4;
+    bool hasZ = abs(rd.z) > 1e-4;
+    vec2 invRdXZ = vec2(hasX ? (1.0 / rd.x) : 0.0, hasZ ? (1.0 / rd.z) : 0.0);
+    vec2 tDelta = vec2(hasX ? abs(cellSize * invRdXZ.x) : 1e20, hasZ ? abs(cellSize * invRdXZ.y) : 1e20);
     vec2 nextBound = (cell + max(stepDir, vec2(0.0))) * cellSize;
-    vec2 tMax = tLayerEnter + (nextBound - startXZ) * invRdXZ;
+    vec2 tMax = vec2(
+        hasX ? (tLayerEnter + (nextBound.x - startXZ.x) * invRdXZ.x) : 1e20,
+        hasZ ? (tLayerEnter + (nextBound.y - startXZ.y) * invRdXZ.y) : 1e20
+    );
 
     float jitter = ignHash(gl_FragCoord.xy);
     float cosTheta = dot(rd, sunDir);
     float sunVis = smoothstep(-0.08, 0.05, sunDir.y) * (1.0 - uNightFactor * 0.92);
-    vec3 sunRadiance = uSunLin * 2.30 * sunVis;
-    vec3 skyZenithCol = mix(uAmbientLin, vec3(0.76, 0.86, 0.98), 0.28) * (1.0 - uNightFactor * 0.82);
-    vec3 skyUnderCol  = mix(uAmbientLin * 0.30, horizonLin * 0.36, 0.28) * (1.0 - uNightFactor * 0.84);
+    // Balanced exposure so sunlit crests stay crisp instead of blowing out to flat white
+    vec3 sunRadiance  = uSunLin * 1.48 * sunVis;
+    vec3 skyZenithCol = mix(uAmbientLin * 0.82, vec3(0.68, 0.80, 0.96), 0.24) * (1.0 - uNightFactor * 0.82);
+    vec3 skyUnderCol  = mix(uAmbientLin * 0.18, horizonLin * 0.26, 0.24) * (1.0 - uNightFactor * 0.85);
 
     const float sunFrac[6] = float[6](0.025, 0.06, 0.12, 0.22, 0.38, 0.65);
 
     vec3 totalScat = vec3(0.0);
     float totalT = 1.0;
 
-    // Walk up to 12 cells front-to-back across the sky
-    for (int cStep = 0; cStep < 12; ++cStep) {
+    // Walk up to 18 cells front-to-back so diagonal horizon rays never clip early
+    for (int cStep = 0; cStep < 18; ++cStep) {
         if (totalT < 0.015) break;
 
         vec3 rnd = cumulusHash32(cell);
@@ -225,14 +228,16 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
             vec3 cloudScale = uCloudScaleMeters * scaleJitter;
             vec3 invHalf = 2.0 / cloudScale;
 
-            vec2 cellJitterXZ = (rnd2.xy - 0.5) * (cellSize * 0.10);
+            // Strictly bound cloud + jitter inside its DDA cell (eliminates grazing boundary clips)
+            float rHoriz = 0.5 * length(cloudScale.xz);
+            float maxShift = max(0.0, cellSize * 0.48 - rHoriz);
+            vec2 cellJitterXZ = (rnd2.xy - 0.5) * (2.0 * maxShift);
             vec3 cellOrigin = vec3(
                 (cell.x + 0.5) * cellSize + cellJitterXZ.x + uCloudWind.x,
                 baseY,
                 (cell.y + 0.5) * cellSize + cellJitterXZ.y + uCloudWind.z
             );
 
-            float rHoriz = 0.5 * length(cloudScale.xz);
             vec3 bmin = vec3(cellOrigin.x - rHoriz, cellOrigin.y, cellOrigin.z - rHoriz);
             vec3 bmax = vec3(cellOrigin.x + rHoriz, cellOrigin.y + cloudScale.y, cellOrigin.z + rHoriz);
 
@@ -241,7 +246,8 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                 float tStart = max(hit.x, tLayerEnter);
                 float tEnd   = min(hit.y, tLayerExit);
                 float span   = tEnd - tStart;
-                int steps = int(clamp(mix(80.0, 48.0, clamp(tStart / 3200.0, 0.0, 1.0)), 48.0, 80.0));
+                // Fixed step count removes integer step-popping when panning the camera
+                const int steps = 64;
                 float ds = span / float(steps);
                 float sunBase = 0.42 * length(cloudScale);
 
@@ -251,7 +257,7 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                 for (int i = 0; i < steps; ++i) {
                     if (cloudT < 0.015) break;
 
-                    float t = tStart + (float(i) + jitter) * ds;
+                    float t = tStart + (float(i) + 0.5 * jitter) * ds;
                     vec3 localP = (ro + rd * t) - cellOrigin;
                     float nearFade = smoothstep(0.0, 24.0, t);
                     float d = cumulusSampleCell(localP, invHalf, rotXZ, mirrorXZ, warpOff, true) * nearFade;
@@ -269,14 +275,13 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                         od += cumulusSampleCell(sp, invHalf, rotXZ, mirrorXZ, warpOff, false) * uCloudDensityMult * stepW;
                     }
 
-                    float ms = cumulusMultiScatter(od, cosTheta);
-                    // Crevice powder darkening away from sun + silver-lining punch toward sun
-                    float powder = mix(1.0, 0.58 + 0.42 * (1.0 - exp(-od * 1.85)), smoothstep(0.55, -0.35, cosTheta));
-                    float silverBoost = 1.0 + 0.35 * pow(max(cosTheta, 0.0), 6.0) * exp(-od * 0.65);
-                    vec3 direct = sunRadiance * (ms * 4.0 * PI) * powder * silverBoost;
+                    // Stronger optical-depth contrast preserves cauliflower bump shadows
+                    float ms = cumulusMultiScatter(od * 1.32, cosTheta);
+                    float silverBoost = 1.0 + 0.28 * pow(max(cosTheta, 0.0), 6.0) * exp(-od * 0.85);
+                    vec3 direct = sunRadiance * (ms * 4.0 * PI) * silverBoost;
                     float hFrac = clamp(localP.y / cloudScale.y, 0.0, 1.0);
-                    vec3 ambient = mix(skyUnderCol, skyZenithCol, pow(hFrac, 0.85))
-                                 * (0.32 + 0.68 * exp(-od * 0.52));
+                    vec3 ambient = mix(skyUnderCol, skyZenithCol, pow(hFrac, 0.72))
+                                 * (0.22 + 0.78 * exp(-od * 0.65));
 
                     vec3 lum = (direct + ambient) * sigmaT;
                     float stepT = exp(-sigmaT * ds);
@@ -286,9 +291,12 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                     cloudT *= stepT;
                 }
 
-                // Smooth aerial perspective dissolve into horizon haze per cloud
-                float aerial = exp(-tStart * 0.00026);
-                vec3 blendedCloud = mix(horizonLin * (1.0 - cloudT), cloudScat, aerial);
+                // Smooth distance dissolve + far horizon fade so clouds never pop at tLayerExit
+                float farFade = smoothstep(6400.0, 4600.0, tStart);
+                float cloudOpacity = (1.0 - cloudT) * farFade;
+                cloudT = 1.0 - cloudOpacity;
+                float aerial = exp(-tStart * 0.00028);
+                vec3 blendedCloud = mix(horizonLin * cloudOpacity, cloudScat * farFade, aerial);
                 totalScat += totalT * blendedCloud;
                 totalT *= cloudT;
             }
@@ -720,6 +728,6 @@ void main() {
     vec3 horizLin = pow(max(horizDirCol, vec3(0.0)), vec3(2.2));
     vec4 clouds = raymarchClouds(uCamPos, rd, sun, horizLin);
     vec3 hdrCol = skyLin * clouds.a + clouds.rgb;
-    vec3 mapped = acesFilm(hdrCol * 1.15);
+    vec3 mapped = acesFilm(hdrCol * 0.94);
     fragColor = vec4(pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }

@@ -30,7 +30,7 @@ public class CloudUniforms {
     // Verified JangaFX Cumulus VDB constants from cumulus_hero_128.json
     public final Vector3f heroScaleMeters = new Vector3f(289.75f, 151.52f, 420.0f);
     public float heroDensityBase = 0.16f;
-    public float heroCellSize = 700.0f;
+    public float heroCellSize = 820.0f;
 
     // Precomputed linear lighting & wind state
     private final Vector3f sunLin = new Vector3f();

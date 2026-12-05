@@ -9,6 +9,7 @@ void main() {
     vec2 ndc = uv * 2.0 - 1.0;
     gl_Position = vec4(ndc, 1.0, 1.0);
 
-    vec4 worldFar = uInvViewProj * vec4(ndc, 1.0, 1.0);
-    vRayDir = worldFar.xyz / worldFar.w;
+    // Unproject at mid-depth (ndc.z = 0.0) instead of far plane for stable float precision
+    vec4 worldMid = uInvViewProj * vec4(ndc, 0.0, 1.0);
+    vRayDir = worldMid.xyz / worldMid.w;
 }
