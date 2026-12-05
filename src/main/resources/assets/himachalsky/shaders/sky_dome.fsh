@@ -145,8 +145,8 @@ float cumulusMultiScatter(float opticalDepth, float cosTheta) {
     return acc;
 }
 
-float cumulusSampleCell(vec3 localPos, vec3 invHalfScale, mat2 rotXZ) {
-    vec2 rXZ = rotXZ * localPos.xz;
+float cumulusSampleCell(vec3 localPos, vec3 invHalfScale, mat2 rotXZ, vec2 mirrorXZ, vec3 warpOff, bool doDetail) {
+    vec2 rXZ = (rotXZ * localPos.xz) * mirrorXZ;
     vec3 uvw = vec3(
         rXZ.x * invHalfScale.x * 0.5 + 0.5,
         localPos.y * invHalfScale.y * 0.5,
@@ -155,12 +155,18 @@ float cumulusSampleCell(vec3 localPos, vec3 invHalfScale, mat2 rotXZ) {
     if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) {
         return 0.0;
     }
-    return texture(uCumulusHero3D, uvw).r;
+    float d = texture(uCumulusHero3D, uvw).r;
+    if (doDetail && d > 0.005) {
+        // Subtle per-cell 3D Worley edge erosion breaks up identical silhouettes while keeping 0 borders intact
+        float det = texture(uCloudDetail3D, uvw * 2.6 + warpOff).r;
+        d = clamp(d - (1.0 - det) * 0.13 * (1.0 - d), 0.0, 1.0);
+    }
+    return d;
 }
 
 vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
     float baseY = uCloudAltLow;
-    float topY  = baseY + uCloudScaleMeters.y * 1.18;
+    float topY  = baseY + uCloudScaleMeters.y * 1.34;
 
     if (ro.y < baseY && rd.y <= 0.004) return vec4(0.0, 0.0, 0.0, 1.0);
     if (ro.y > topY  && rd.y >= -0.004) return vec4(0.0, 0.0, 0.0, 1.0);
@@ -188,9 +194,9 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
     float jitter = ignHash(gl_FragCoord.xy);
     float cosTheta = dot(rd, sunDir);
     float sunVis = smoothstep(-0.08, 0.05, sunDir.y) * (1.0 - uNightFactor * 0.92);
-    vec3 sunRadiance = uSunLin * 2.85 * sunVis;
-    vec3 skyZenithCol = mix(uAmbientLin, vec3(0.80, 0.88, 0.98), 0.32) * (1.0 - uNightFactor * 0.80);
-    vec3 skyUnderCol  = mix(uAmbientLin * 0.42, horizonLin * 0.48, 0.35) * (1.0 - uNightFactor * 0.82);
+    vec3 sunRadiance = uSunLin * 2.30 * sunVis;
+    vec3 skyZenithCol = mix(uAmbientLin, vec3(0.76, 0.86, 0.98), 0.28) * (1.0 - uNightFactor * 0.82);
+    vec3 skyUnderCol  = mix(uAmbientLin * 0.30, horizonLin * 0.36, 0.28) * (1.0 - uNightFactor * 0.84);
 
     const float sunFrac[6] = float[6](0.025, 0.06, 0.12, 0.22, 0.38, 0.65);
 
@@ -206,12 +212,20 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
             float angle = rnd.y * 6.28318530718;
             mat2 rotXZ = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
 
-            float scaleJitter = mix(0.82, 1.15, rnd.z);
+            vec3 rnd2 = cumulusHash32(cell + 17.3);
+            vec2 mirrorXZ = vec2(rnd2.z > 0.5 ? 1.0 : -1.0, fract(rnd.x * 31.7) > 0.5 ? 1.0 : -1.0);
+            vec3 warpOff = vec3(rnd.z, rnd2.x, rnd2.y);
+
+            // Non-uniform 3D stretching creates flatter, wider, and taller variations per cell
+            vec3 scaleJitter = vec3(
+                mix(0.76, 1.24, rnd.z),
+                mix(0.72, 1.30, rnd2.x),
+                mix(0.76, 1.24, rnd2.y)
+            );
             vec3 cloudScale = uCloudScaleMeters * scaleJitter;
             vec3 invHalf = 2.0 / cloudScale;
 
-            // Keep cloud strictly inside its cell (0.5 * hypot(289.75, 420) * 1.15 = 293m; cell half = 350m)
-            vec2 cellJitterXZ = (cumulusHash32(cell + 17.3).xy - 0.5) * (cellSize * 0.14);
+            vec2 cellJitterXZ = (rnd2.xy - 0.5) * (cellSize * 0.10);
             vec3 cellOrigin = vec3(
                 (cell.x + 0.5) * cellSize + cellJitterXZ.x + uCloudWind.x,
                 baseY,
@@ -240,7 +254,7 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                     float t = tStart + (float(i) + jitter) * ds;
                     vec3 localP = (ro + rd * t) - cellOrigin;
                     float nearFade = smoothstep(0.0, 24.0, t);
-                    float d = cumulusSampleCell(localP, invHalf, rotXZ) * nearFade;
+                    float d = cumulusSampleCell(localP, invHalf, rotXZ, mirrorXZ, warpOff, true) * nearFade;
                     float sigmaT = d * uCloudDensityMult;
                     if (sigmaT <= 1e-4) continue;
 
@@ -252,14 +266,17 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                         float stepW = sDist - prevDist;
                         prevDist = sDist;
                         vec3 sp = localP + sunDir * midDist;
-                        od += cumulusSampleCell(sp, invHalf, rotXZ) * uCloudDensityMult * stepW;
+                        od += cumulusSampleCell(sp, invHalf, rotXZ, mirrorXZ, warpOff, false) * uCloudDensityMult * stepW;
                     }
 
                     float ms = cumulusMultiScatter(od, cosTheta);
-                    vec3 direct = sunRadiance * (ms * 4.0 * PI);
+                    // Crevice powder darkening away from sun + silver-lining punch toward sun
+                    float powder = mix(1.0, 0.58 + 0.42 * (1.0 - exp(-od * 1.85)), smoothstep(0.55, -0.35, cosTheta));
+                    float silverBoost = 1.0 + 0.35 * pow(max(cosTheta, 0.0), 6.0) * exp(-od * 0.65);
+                    vec3 direct = sunRadiance * (ms * 4.0 * PI) * powder * silverBoost;
                     float hFrac = clamp(localP.y / cloudScale.y, 0.0, 1.0);
-                    vec3 ambient = mix(skyUnderCol, skyZenithCol, pow(hFrac, 0.75))
-                                 * (0.45 + 0.55 * exp(-od * 0.35));
+                    vec3 ambient = mix(skyUnderCol, skyZenithCol, pow(hFrac, 0.85))
+                                 * (0.32 + 0.68 * exp(-od * 0.52));
 
                     vec3 lum = (direct + ambient) * sigmaT;
                     float stepT = exp(-sigmaT * ds);
