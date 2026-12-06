@@ -36,3 +36,11 @@ desktop.ini
 *.log
 *.tmp
 *.bak
+
+# Cloud Lab
+cloud-lab/
+cloud-lab.zip
+
+# Baked Cloud Models & Textures
+src/main/resources/assets/himachalsky/volumes/
+src/main/resources/assets/himachalsky/textures/clouds/

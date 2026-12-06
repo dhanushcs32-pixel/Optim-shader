@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
+import net.minecraft.world.World;
 import org.lwjgl.glfw.GLFW;
 
 public class HimachalSkyClient implements ClientModInitializer {
@@ -32,8 +33,18 @@ public class HimachalSkyClient implements ClientModInitializer {
         });
 
         WorldRenderEvents.BEFORE_ENTITIES.register(context -> {
-            if (context.world() == null) return;
+            if (context.world() == null || context.world().getRegistryKey() != World.OVERWORLD) return;
             SKY_RENDERER.render(context);
+        });
+
+        WorldRenderEvents.AFTER_ENTITIES.register(context -> {
+            if (context.world() == null || context.world().getRegistryKey() != World.OVERWORLD) return;
+            SKY_RENDERER.onAfterEntities(context);
+        });
+
+        WorldRenderEvents.AFTER_TRANSLUCENT.register(context -> {
+            if (context.world() == null || context.world().getRegistryKey() != World.OVERWORLD) return;
+            SKY_RENDERER.onAfterTranslucent(context);
         });
     }
 }

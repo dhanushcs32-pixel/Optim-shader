@@ -1,12 +1,6 @@
 package com.himachal.sky.render;
 
 public final class CloudNoiseBaker {
-    private static final byte[] GRAD3 = {
-        1, 1, 0, -1, 1, 0, 1, -1, 0, -1, -1, 0,
-        1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, -1,
-        0, 1, 1, 0, -1, 1, 0, 1, -1, 0, -1, -1
-    };
-
     private CloudNoiseBaker() {}
 
     private static float clamp01(float v) {
@@ -84,7 +78,7 @@ public final class CloudNoiseBaker {
         return clamp01(1.0f - (float) Math.sqrt(minD2));
     }
 
-    /** 2D Seamless Weather + Altocumulus/Cirrus Atlas (256x256 RGBA). */
+    /** 2D Seamless Weather + Rain-Curtain + Breakup Atlas (256x256 RGBA). */
     public static byte[] generateCloudNoiseRGBA(int size) {
         float[] g2 = buildPerlinGrad2D(2, 71);
         float[] g4 = buildPerlinGrad2D(4, 89);
@@ -201,8 +195,9 @@ public final class CloudNoiseBaker {
                             if (d2 < minD2) minD2 = d2;
                         }
                     }
-                    float r = Math.min(1.0f, (float) Math.sqrt(minD2) * 0.94f);
-                    out[idx++] = 1.0f - (0.45f * r + 0.55f * r * r);
+                    // True 3D hemisphere profile sqrt(1 - r^2): plump rounded cotton dome with tight creases
+                    float r = Math.min(1.0f, (float) Math.sqrt(minD2) * 1.06f);
+                    out[idx++] = (float) Math.sqrt(Math.max(0.0f, 1.0f - r * r));
                 }
             }
         }
@@ -218,88 +213,6 @@ public final class CloudNoiseBaker {
         }
     }
 
-    private static byte[] buildPerlinGradIdx3D(int period, int seed) {
-        byte[] table = new byte[period * period * period];
-        int k = 0;
-        for (int z = 0; z < period; z++) {
-            for (int y = 0; y < period; y++) {
-                for (int x = 0; x < period; x++) {
-                    table[k++] = (byte) ((hash3UInt(x, y, z, seed) % 12) * 3);
-                }
-            }
-        }
-        return table;
-    }
-
-    private static float evalPerlin3DTable(float gx, float gy, float gz, int period, int mask, int p2, byte[] idxTable) {
-        int ix = (int) Math.floor(gx);
-        int iy = (int) Math.floor(gy);
-        int iz = (int) Math.floor(gz);
-        float fx = gx - ix, fy = gy - iy, fz = gz - iz;
-        float u = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
-        float v = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
-        float w = fz * fz * fz * (fz * (fz * 6.0f - 15.0f) + 10.0f);
-
-        int x0 = ix & mask, x1 = (ix + 1) & mask;
-        int y0 = (iy & mask) * period, y1 = ((iy + 1) & mask) * period;
-        int z0 = (iz & mask) * p2, z1 = ((iz + 1) & mask) * p2;
-
-        int gi = idxTable[z0 + y0 + x0] & 0xff; float n000 = GRAD3[gi] * fx + GRAD3[gi + 1] * fy + GRAD3[gi + 2] * fz;
-        gi = idxTable[z0 + y0 + x1] & 0xff;     float n100 = GRAD3[gi] * (fx - 1) + GRAD3[gi + 1] * fy + GRAD3[gi + 2] * fz;
-        gi = idxTable[z0 + y1 + x0] & 0xff;     float n010 = GRAD3[gi] * fx + GRAD3[gi + 1] * (fy - 1) + GRAD3[gi + 2] * fz;
-        gi = idxTable[z0 + y1 + x1] & 0xff;     float n110 = GRAD3[gi] * (fx - 1) + GRAD3[gi + 1] * (fy - 1) + GRAD3[gi + 2] * fz;
-        gi = idxTable[z1 + y0 + x0] & 0xff;     float n001 = GRAD3[gi] * fx + GRAD3[gi + 1] * fy + GRAD3[gi + 2] * (fz - 1);
-        gi = idxTable[z1 + y0 + x1] & 0xff;     float n101 = GRAD3[gi] * (fx - 1) + GRAD3[gi + 1] * fy + GRAD3[gi + 2] * (fz - 1);
-        gi = idxTable[z1 + y1 + x0] & 0xff;     float n011 = GRAD3[gi] * fx + GRAD3[gi + 1] * (fy - 1) + GRAD3[gi + 2] * (fz - 1);
-        gi = idxTable[z1 + y1 + x1] & 0xff;     float n111 = GRAD3[gi] * (fx - 1) + GRAD3[gi + 1] * (fy - 1) + GRAD3[gi + 2] * (fz - 1);
-
-        float nx00 = n000 + (n100 - n000) * u;
-        float nx10 = n010 + (n110 - n010) * u;
-        float nx01 = n001 + (n101 - n001) * u;
-        float nx11 = n011 + (n111 - n011) * u;
-        float nxy0 = nx00 + (nx10 - nx00) * v;
-        float nxy1 = nx01 + (nx11 - nx01) * v;
-        return clamp01((nxy0 + (nxy1 - nxy0) * w) * 0.65f + 0.5f);
-    }
-
-    /** Single-Channel R8 3D Base Cloud Volume (64^3 = 256 KB or 128^3 = 2 MB). */
-    public static byte[] generateCloudBase3DR8(int size) {
-        int n = size * size * size;
-        float[] w4 = new float[n];
-        float[] w8 = new float[n];
-        float[] w16 = new float[n];
-
-        fillWorleyVolume3D(w4, size, 4, 17);
-        fillWorleyVolume3D(w8, size, 8, 41);
-        fillWorleyVolume3D(w16, size, 16, 73);
-
-        byte[] pIdx4 = buildPerlinGradIdx3D(4, 101);
-        byte[] pIdx8 = buildPerlinGradIdx3D(8, 149);
-        byte[] pIdx16 = buildPerlinGradIdx3D(16, 197);
-
-        byte[] data = new byte[n];
-        float invS = 1.0f / size;
-        int idx = 0;
-        for (int z = 0; z < size; z++) {
-            float fz = z * invS;
-            for (int y = 0; y < size; y++) {
-                float fy = y * invS;
-                for (int x = 0; x < size; x++) {
-                    float fx = x * invS;
-                    float pRaw = evalPerlin3DTable(fx * 4, fy * 4, fz * 4, 4, 3, 16, pIdx4) * 0.62f
-                               + evalPerlin3DTable(fx * 8, fy * 8, fz * 8, 8, 7, 64, pIdx8) * 0.28f
-                               + evalPerlin3DTable(fx * 16, fy * 16, fz * 16, 16, 15, 256, pIdx16) * 0.10f;
-                    float p = clamp01((pRaw - 0.5f) * 1.7f + 0.5f);
-                    float worleyFbm = w4[idx] * 0.625f + w8[idx] * 0.25f + w16[idx] * 0.125f;
-                    float pw = clamp01(p * 0.36f + worleyFbm * 0.64f);
-                    float baseCloud = remap01(pw, (1.0f - worleyFbm) * 0.36f, 1.0f);
-                    data[idx++] = (byte) Math.round(baseCloud * 255.0f);
-                }
-            }
-        }
-        return data;
-    }
-
     /** Single-Channel R8 3D Detail Erosion Volume (64^3 = 256 KB). */
     public static byte[] generateCloudDetail3DR8(int size) {
         int n = size * size * size;
@@ -313,7 +226,7 @@ public final class CloudNoiseBaker {
 
         byte[] data = new byte[n];
         for (int i = 0; i < n; i++) {
-            float fbm = w4[i] * 0.625f + w8[i] * 0.25f + w16[i] * 0.125f;
+            float fbm = w4[i] * 0.56f + w8[i] * 0.29f + w16[i] * 0.15f;
             data[i] = (byte) Math.round(fbm * 255.0f);
         }
         return data;

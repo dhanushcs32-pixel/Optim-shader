@@ -9,10 +9,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.FloatBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 
 public class SkyShaderProgram {
     private final int programId;
     private final int emptyVao;
+    private final Map<String, Integer> uniformCache = new HashMap<>(64);
 
     public SkyShaderProgram(String vertResourcePath, String fragResourcePath) {
         int vert = compile(GL20.GL_VERTEX_SHADER, loadResource(vertResourcePath));
@@ -53,6 +56,10 @@ public class SkyShaderProgram {
         }
     }
 
+    private int getLocation(String name) {
+        return uniformCache.computeIfAbsent(name, n -> GL20.glGetUniformLocation(programId, n));
+    }
+
     public void bind() {
         GL20.glUseProgram(programId);
         GL30.glBindVertexArray(emptyVao);
@@ -64,22 +71,30 @@ public class SkyShaderProgram {
     }
 
     public void setUniform1i(String name, int value) {
-        int loc = GL20.glGetUniformLocation(programId, name);
+        int loc = getLocation(name);
         if (loc >= 0) GL20.glUniform1i(loc, value);
     }
 
     public void setUniform1f(String name, float v) {
-        int loc = GL20.glGetUniformLocation(programId, name);
+        int loc = getLocation(name);
         if (loc >= 0) GL20.glUniform1f(loc, v);
     }
 
-    public void setUniform3f(String name, float x, float y, float z) {
-        int loc = GL20.glGetUniformLocation(programId, name);
+        public void setUniform2f(String name, float x, float y) {
+        int loc = getLocation(name);
+        if (loc >= 0) GL20.glUniform2f(loc, x, y);
+    }
+public void setUniform3f(String name, float x, float y, float z) {
+        int loc = getLocation(name);
         if (loc >= 0) GL20.glUniform3f(loc, x, y, z);
     }
 
-    public void setUniformMatrix4f(String name, Matrix4f mat) {
-        int loc = GL20.glGetUniformLocation(programId, name);
+        public void setUniform4fv(String name, float[] values) {
+        int loc = getLocation(name);
+        if (loc >= 0) GL20.glUniform4fv(loc, values);
+    }
+public void setUniformMatrix4f(String name, Matrix4f mat) {
+        int loc = getLocation(name);
         if (loc < 0) return;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             FloatBuffer fb = stack.mallocFloat(16);

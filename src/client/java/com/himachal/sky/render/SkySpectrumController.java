@@ -4,63 +4,153 @@ import net.minecraft.client.world.ClientWorld;
 import org.joml.Vector3f;
 
 /**
- * Diurnal sky spectrum & cloud mood controller (ported from sky_spectrum.js).
+ * Himachal Real-Time 2D Funnel Sky Spectrum Controller:
+ * X = timeNorm (0.00 Midday -> 0.42 Golden -> 0.58 Sunset -> 0.72 Dusk Break -> 0.86 Blue Hour -> 1.00 Night)
+ * Y = spectrumMood (0.00 Cool/Golden Breadth -> 1.00 Deep Coral/Pink/Magenta Breadth)
  */
 public class SkySpectrumController {
+    public static final int GENUS_AUTO = 11;
+
     public static final String[] GENUS_NAMES = {
-        "Cumulus",
-        "Cumulus Congestus",
-        "Cumulonimbus",
-        "Lenticular",
-        "Stratocumulus",
-        "Stratus",
-        "Nimbostratus",
-        "Altocumulus",
-        "Altostratus",
-        "Cirrocumulus",
-        "Cirrostratus (22 Halo)",
-        "Cirrus",
-        "Realistic Weather (Auto)"
+        "Cumulus",                  // 0
+        "Cumulus Congestus",        // 1
+        "Cumulonimbus (Supercell)", // 2
+        "Stratocumulus",            // 3
+        "Stratus",                  // 4
+        "Nimbostratus",             // 5
+        "Altocumulus",              // 6
+        "Altostratus",              // 7
+        "Cirrocumulus",             // 8
+        "Cirrostratus (22 Halo)",   // 9
+        "Cirrus",                   // 10
+        "Realistic Weather (Auto)"  // 11
     };
 
     public boolean syncWorldTime = true;
-    public float timeHours = 12.0f;      // 0..24 (6 = sunrise, 12 = noon, 18 = sunset)
-    public float cloudCoverage = 0.52f;  // 0..1
-    public float cloudDensity = 0.055f;  // 0.01..0.12
-    public float hazeDensity = 0.55f;    // 0..1
-    public float cloudAltLow = 192.0f;   // 128..420 (vanilla = 192)
-    public float cloudWindSpeed = 6.5f;  // 0..25
-    public int cloudGenus = 12;          // Default: Realistic Weather (Auto)
-    public int autoRerollCount = 0;      // Increments to force a new multi-layer Auto regime
+    public boolean playCycle = false;
+    public float timeNorm = 0.05f;        // 0.00 (Midday) .. 1.00 (Night)
+    public float spectrumMood = 0.54f;    // 0.00 (Soft/Golden) .. 1.00 (Rich Pink/Magenta Breadth)
+    public float timeHours = 12.2f;       // Derived 0..24h display clock
+    public float cloudCoverage = 0.58f;   // 0..1
+    public float cloudSize = 1.10f;       // 0.60..1.80x
+    public float crepuscularRays = 0.72f; // 0..1 (sky-only cloud-gap sunbeams)
+    public float cloudDensity = 0.055f;   // 0.01..0.12
+    public float hazeDensity = 0.52f;     // 0..1
+    public float cloudAltLow = 192.0f;    // 128..420
+    public float cloudWindSpeed = 6.5f;   // 0..25
+    public int cloudGenus = GENUS_AUTO;
+    public int autoRerollCount = 0;
     public String activeRegimeName = "Fair Cumulus + Cirrus";
+    public boolean testStormFront = false;
+    public int cloudResPreset = 1;        // 0 = 55%, 1 = 75%, 2 = 100%
+    public int terrainFxMode = 0;         // 0 = Cloud+AO+RT, 1 = Cloud Only, 2 = OFF
+    public int waterMode = 0;             // 0 = Beas+SSR, 1 = Fast, 2 = Vanilla
+    public int giMode = 1;                // 0 = OFF, 1 = SSGI ON
+    public int wetMode = 0;               // 0 = Auto, 1 = Force Wet, 2 = Dry
 
-    public void rerollAutoRegime() {
-        cloudGenus = 12;
-        autoRerollCount++;
+    public int spectrumRevision = 0;      // Bumps on UI drag/preset so cloud TAA responds immediately
+    private long lastPlayNanos = 0L;
+
+    public void notifySpectrumEdited() { spectrumRevision++; }
+    public void cycleGiMode()          { giMode = (giMode == 0) ? 1 : 0; }
+    public void cycleWetMode()         { wetMode = (wetMode + 1) % 3; }
+    public void cycleWaterMode()       { waterMode = (waterMode + 1) % 3; }
+    public void cycleTerrainFx()       { terrainFxMode = (terrainFxMode + 1) % 3; }
+    public void cycleCloudRes()        { cloudResPreset = (cloudResPreset + 1) % 3; spectrumRevision++; }
+
+    public void togglePlayCycle() {
+        playCycle = !playCycle;
+        if (playCycle) syncWorldTime = false;
+        lastPlayNanos = System.nanoTime();
     }
 
-    // Live horizon fog color synchronized with BackgroundRendererMixin (sRGB)
+    public void randomizeSpectrum() {
+        syncWorldTime = false;
+        playCycle = false;
+        timeNorm = (float) Math.random();
+        spectrumMood = 0.15f + (float) Math.random() * 0.78f;
+        cloudCoverage = 0.25f + (float) Math.random() * 0.62f;
+        cloudSize = 0.85f + (float) Math.random() * 0.65f;
+        rerollAutoRegime();
+        spectrumRevision++;
+    }
+
+    public String getWaterLabel() {
+        return switch (waterMode) {
+            case 1 -> "Fast";
+            case 2 -> "Vanilla";
+            default -> "Beas+SSR";
+        };
+    }
+
+    public String getTerrainFxLabel() {
+        return switch (terrainFxMode) {
+            case 1 -> "Cloud";
+            case 2 -> "OFF";
+            default -> "Full";
+        };
+    }
+
+    public float getCloudResScale() {
+        return switch (cloudResPreset) {
+            case 1 -> 0.75f;
+            case 2 -> 1.00f;
+            default -> 0.55f;
+        };
+    }
+
+    public String getCloudResLabel() {
+        return switch (cloudResPreset) {
+            case 1 -> "75%";
+            case 2 -> "100%";
+            default -> "55%";
+        };
+    }
+
+    public void rerollAutoRegime() {
+        cloudGenus = GENUS_AUTO;
+        autoRerollCount++;
+        spectrumRevision++;
+    }
+
+    public void toggleTestStormFront() {
+        cloudGenus = GENUS_AUTO;
+        testStormFront = !testStormFront;
+        spectrumRevision++;
+    }
+
     public final Vector3f activeFogColor = new Vector3f(0.55f, 0.72f, 0.90f);
     public boolean fogColorReady = false;
 
-    // Palette anchors (sRGB)
-    private static final Vector3f DAY_ZENITH   = new Vector3f(0.28f, 0.52f, 0.82f);
-    private static final Vector3f DAY_MID      = new Vector3f(0.50f, 0.68f, 0.87f);
-    private static final Vector3f DAY_HORIZ    = new Vector3f(0.73f, 0.83f, 0.92f);
-    private static final Vector3f DAY_HWARM    = new Vector3f(0.78f, 0.86f, 0.93f);
+    // 2D Funnel Spectrum Palette Anchors (sRGB)
+    private static final Vector3f DAY_ZENITH   = new Vector3f(0.24f, 0.49f, 0.84f);
+    private static final Vector3f DAY_MID      = new Vector3f(0.49f, 0.69f, 0.90f);
+    private static final Vector3f DAY_HORIZ    = new Vector3f(0.75f, 0.85f, 0.94f);
+    private static final Vector3f DAY_HWARM    = new Vector3f(0.82f, 0.89f, 0.95f);
     private static final Vector3f DAY_SUN      = new Vector3f(1.00f, 0.96f, 0.88f);
 
-    private static final Vector3f GOLD_ZENITH  = new Vector3f(0.20f, 0.30f, 0.54f);
-    private static final Vector3f GOLD_MID     = new Vector3f(0.56f, 0.45f, 0.52f);
-    private static final Vector3f GOLD_HORIZ   = new Vector3f(0.88f, 0.56f, 0.38f);
-    private static final Vector3f GOLD_HWARM   = new Vector3f(1.00f, 0.66f, 0.32f);
-    private static final Vector3f GOLD_SUN     = new Vector3f(1.00f, 0.68f, 0.36f);
+    private static final Vector3f GOLD_ZENITH  = new Vector3f(0.28f, 0.36f, 0.58f);
+    private static final Vector3f GOLD_MID     = new Vector3f(0.88f, 0.54f, 0.34f);
+    private static final Vector3f GOLD_HORIZ   = new Vector3f(1.00f, 0.68f, 0.30f);
+    private static final Vector3f GOLD_HWARM   = new Vector3f(1.00f, 0.80f, 0.36f);
+    private static final Vector3f GOLD_SUN     = new Vector3f(1.00f, 0.66f, 0.24f);
 
-    private static final Vector3f NIGHT_ZENITH = new Vector3f(0.06f, 0.09f, 0.18f);
-    private static final Vector3f NIGHT_MID    = new Vector3f(0.10f, 0.15f, 0.27f);
-    private static final Vector3f NIGHT_HORIZ  = new Vector3f(0.12f, 0.17f, 0.27f);
-    private static final Vector3f NIGHT_HWARM  = new Vector3f(0.16f, 0.20f, 0.30f);
-    private static final Vector3f NIGHT_SUN    = new Vector3f(0.45f, 0.55f, 0.78f);
+    private static final Vector3f DUSK_ZENITH  = new Vector3f(0.14f, 0.08f, 0.24f);
+    private static final Vector3f DUSK_MID     = new Vector3f(0.44f, 0.19f, 0.37f);
+    private static final Vector3f DUSK_HORIZ   = new Vector3f(0.76f, 0.30f, 0.44f);
+    private static final Vector3f DUSK_HWARM   = new Vector3f(0.86f, 0.38f, 0.40f);
+    private static final Vector3f DUSK_SUN     = new Vector3f(0.84f, 0.36f, 0.48f);
+
+    private static final Vector3f BLUE_ZENITH  = new Vector3f(0.06f, 0.09f, 0.20f);
+    private static final Vector3f BLUE_MID     = new Vector3f(0.11f, 0.16f, 0.32f);
+    private static final Vector3f BLUE_HORIZ   = new Vector3f(0.20f, 0.22f, 0.38f);
+    private static final Vector3f BLUE_HWARM   = new Vector3f(0.36f, 0.24f, 0.38f);
+    private static final Vector3f BLUE_SUN     = new Vector3f(0.44f, 0.50f, 0.72f);
+    private static final Vector3f NIGHT_ZENITH = new Vector3f(0.042f, 0.068f, 0.148f);
+    private static final Vector3f NIGHT_MID    = new Vector3f(0.070f, 0.110f, 0.210f);
+    private static final Vector3f NIGHT_HORIZ  = new Vector3f(0.090f, 0.130f, 0.220f);
+    private static final Vector3f NIGHT_HWARM  = new Vector3f(0.125f, 0.162f, 0.255f);
+    private static final Vector3f NIGHT_SUN    = new Vector3f(0.48f, 0.58f, 0.82f);
 
     private static float clamp01(float v) {
         return Math.max(0.0f, Math.min(1.0f, v));
@@ -79,83 +169,222 @@ public class SkySpectrumController {
         );
     }
 
+    /** Exact funnel half-height (0..0.5) matching image_e9b46a.png expanding wedge */
+    public static float funnelHalfHeight(float x) {
+        float t = clamp01(x);
+        float expand = smoothstep(0.02f, 0.76f, t);
+        return 0.14f + 0.36f * expand;
+    }
+
+    /** Evaluates exact 2D funnel ARGB color at (x=timeNorm, y=moodNorm) matching image_e9b46a.png */
+    public static int sampleFunnelArgb(float x, float y) {
+        float t = clamp01(x);
+        float m = clamp01(y);
+
+        Vector3f top = new Vector3f();
+        Vector3f bot = new Vector3f();
+
+        if (t < 0.32f) {
+            float f = t / 0.32f;
+            mix3(top, new Vector3f(0.76f, 0.84f, 0.90f), new Vector3f(0.95f, 0.82f, 0.56f), f);
+            mix3(bot, new Vector3f(0.72f, 0.80f, 0.86f), new Vector3f(0.92f, 0.68f, 0.46f), f);
+        } else if (t < 0.50f) {
+            // Golden peak transitioning into Sunset Rays (starts deepening right after ~0.46)
+            float f = (t - 0.32f) / 0.18f;
+            mix3(top, new Vector3f(0.95f, 0.82f, 0.56f), new Vector3f(0.94f, 0.50f, 0.24f), f);
+            mix3(bot, new Vector3f(0.92f, 0.68f, 0.46f), new Vector3f(0.84f, 0.26f, 0.34f), f);
+        } else if (t < 0.68f) {
+            // Post-Golden progressive darkening through crimson-rose into deep twilight plum
+            float f = (t - 0.50f) / 0.18f;
+            mix3(top, new Vector3f(0.94f, 0.50f, 0.24f), new Vector3f(0.42f, 0.22f, 0.44f), f);
+            mix3(bot, new Vector3f(0.84f, 0.26f, 0.34f), new Vector3f(0.46f, 0.13f, 0.34f), f);
+        } else if (t < 0.84f) {
+            // Deep Blue Hour twilight
+            float f = (t - 0.68f) / 0.16f;
+            mix3(top, new Vector3f(0.42f, 0.22f, 0.44f), new Vector3f(0.11f, 0.15f, 0.30f), f);
+            mix3(bot, new Vector3f(0.46f, 0.13f, 0.34f), new Vector3f(0.09f, 0.08f, 0.22f), f);
+        } else {
+            // Deep Night
+            float f = (t - 0.84f) / 0.16f;
+            mix3(top, new Vector3f(0.11f, 0.15f, 0.30f), new Vector3f(0.03f, 0.045f, 0.095f), f);
+            mix3(bot, new Vector3f(0.09f, 0.08f, 0.22f), new Vector3f(0.02f, 0.025f, 0.065f), f);
+        }
+
+        Vector3f c = new Vector3f();
+        mix3(c, top, bot, m);
+        int r = (int) (clamp01(c.x) * 255.0f);
+        int g = (int) (clamp01(c.y) * 255.0f);
+        int b = (int) (clamp01(c.z) * 255.0f);
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
     public void applyPreset(String preset) {
         syncWorldTime = false;
+        playCycle = false;
         switch (preset) {
-            case "midday" -> {
-                timeHours = 12.5f;
-                cloudCoverage = 0.48f;
-                cloudDensity = 0.055f;
-                hazeDensity = 0.45f;
-                cloudAltLow = 192.0f;
-            }
-            case "golden" -> {
-                timeHours = 17.65f;
-                cloudCoverage = 0.54f;
-                cloudDensity = 0.058f;
-                hazeDensity = 0.72f;
-                cloudAltLow = 192.0f;
+            case "hazy_day" -> {
+                timeNorm = 0.06f;
+                spectrumMood = 0.42f;
+                cloudCoverage = 0.52f;
+                cloudSize = 1.10f;
+                crepuscularRays = 0.58f;
+                hazeDensity = 0.58f;
+                cloudGenus = GENUS_AUTO;
             }
             case "overcast" -> {
-                timeHours = 14.0f;
-                cloudCoverage = 0.80f;
-                cloudDensity = 0.068f;
-                hazeDensity = 0.82f;
-                cloudAltLow = 176.0f;
+                timeNorm = 0.18f;
+                spectrumMood = 0.35f;
+                cloudCoverage = 0.86f;
+                cloudSize = 1.25f;
+                crepuscularRays = 0.25f;
+                hazeDensity = 0.75f;
+                cloudGenus = 4; // Stratus overcast
+            }
+            case "golden" -> {
+                timeNorm = 0.44f;
+                spectrumMood = 0.38f;
+                cloudCoverage = 0.56f;
+                cloudSize = 1.15f;
+                crepuscularRays = 0.82f;
+                hazeDensity = 0.65f;
+                cloudGenus = GENUS_AUTO;
+            }
+            case "sunset_rays" -> {
+                timeNorm = 0.58f;
+                spectrumMood = 0.62f;
+                cloudCoverage = 0.60f;
+                cloudSize = 1.20f;
+                crepuscularRays = 0.95f;
+                hazeDensity = 0.72f;
+                cloudGenus = GENUS_AUTO;
+            }
+            case "dusk_break" -> {
+                timeNorm = 0.72f;
+                spectrumMood = 0.76f;
+                cloudCoverage = 0.54f;
+                cloudSize = 1.15f;
+                crepuscularRays = 0.62f;
+                hazeDensity = 0.68f;
+                cloudGenus = GENUS_AUTO;
+            }
+            case "blue_hour" -> {
+                timeNorm = 0.85f;
+                spectrumMood = 0.52f;
+                cloudCoverage = 0.48f;
+                cloudSize = 1.10f;
+                crepuscularRays = 0.30f;
+                hazeDensity = 0.50f;
+                cloudGenus = GENUS_AUTO;
             }
             case "night" -> {
-                timeHours = 22.5f;
+                timeNorm = 0.98f;
+                spectrumMood = 0.50f;
                 cloudCoverage = 0.42f;
-                cloudDensity = 0.048f;
+                cloudSize = 1.05f;
+                crepuscularRays = 0.20f;
                 hazeDensity = 0.35f;
-                cloudAltLow = 192.0f;
+                cloudGenus = GENUS_AUTO;
             }
         }
+        spectrumRevision++;
     }
 
     public void apply(CloudUniforms u, ClientWorld world) {
-        if (syncWorldTime && world != null) {
-            long ticks = Math.floorMod(world.getTimeOfDay(), 24000L);
-            timeHours = ((ticks / 1000.0f) + 6.0f) % 24.0f;
+        long now = System.nanoTime();
+        if (playCycle) {
+            float dt = (lastPlayNanos == 0L) ? 0.016f : Math.min((now - lastPlayNanos) * 1e-9f, 0.1f);
+            timeNorm = (timeNorm + dt * 0.022f) % 1.0f;
+            syncWorldTime = false;
+        }
+        lastPlayNanos = now;
+
+        float sunY, sunX;
+        if (world != null) {
+            long mcTicks = Math.floorMod(world.getTimeOfDay(), 24000L);
+            float mcSunY = (float) Math.sin((mcTicks / 24000.0) * Math.PI * 2.0);
+            u.mcVanillaNight = clamp01(1.0f - smoothstep(-0.16f, 0.08f, mcSunY));
+            u.moonPhase = world.getMoonPhase();
+            if (syncWorldTime) {
+                timeHours = ((mcTicks / 1000.0f) + 6.0f) % 24.0f;
+                double ang = ((timeHours - 6.0) / 24.0) * Math.PI * 2.0;
+                sunY = (float) Math.sin(ang);
+                sunX = (float) Math.cos(ang);
+                // Map solar elevation smoothly onto 0..1 funnel timeNorm (0 = high noon, 0.58 = sunset, 1 = midnight)
+                timeNorm = clamp01((0.88f - sunY) / 1.48f);
+            } else {
+                // Non-linear perceptual mapping from funnel timeNorm (0..1) -> solar angle (noon -> golden -> dusk -> midnight)
+                float elevDeg = (timeNorm < 0.62f)
+                    ? (68.0f - (timeNorm / 0.62f) * 65.0f)
+                    : (3.0f - ((timeNorm - 0.62f) / 0.38f) * 35.0f);
+                double rad = Math.toRadians(elevDeg);
+                sunY = (float) Math.sin(rad);
+                sunX = -(float) Math.cos(rad);
+                timeHours = (12.0f + timeNorm * 10.5f) % 24.0f;
+            }
+        } else {
+            u.mcVanillaNight = 0.0f;
+            u.moonPhase = 0;
+            float elevDeg = 68.0f - timeNorm * 100.0f;
+            double rad = Math.toRadians(elevDeg);
+            sunY = (float) Math.sin(rad);
+            sunX = -(float) Math.cos(rad);
+            timeHours = (12.0f + timeNorm * 10.5f) % 24.0f;
         }
 
-        // Solar arc: 6:00 = east horizon, 12:00 = zenith-ish, 18:00 = west horizon
-        double angle = ((timeHours - 6.0) / 24.0) * Math.PI * 2.0;
-        float sunY = (float) Math.sin(angle);
-        float sunX = (float) Math.cos(angle);
-        float sunZ = 0.38f;
-        u.sunDir.set(sunX, sunY, sunZ).normalize();
+        u.sunDir.set(sunX, sunY, 0.36f).normalize();
 
-        // Sunset/sunrise band peaks when sunY is near 0.0..0.18
-        float sunset = (1.0f - smoothstep(0.05f, 0.34f, sunY)) * smoothstep(-0.14f, 0.04f, sunY);
-        float night = 1.0f - smoothstep(-0.14f, 0.05f, sunY);
+        // Progressive darkening starts right after Golden (~0.45) -> Dusk -> Blue Hour -> Night
+        float t = clamp01(timeNorm);
+        float mood = clamp01(spectrumMood);
+        float golden   = smoothstep(0.20f, 0.43f, t) * (1.0f - smoothstep(0.54f, 0.68f, t));
+        float dusk     = smoothstep(0.46f, 0.64f, t) * (1.0f - smoothstep(0.76f, 0.88f, t));
+        float blueHour = smoothstep(0.68f, 0.82f, t) * (1.0f - smoothstep(0.89f, 0.96f, t));
+        float night    = smoothstep(0.78f, 0.94f, t);
+        float twiDark  = smoothstep(0.45f, 0.88f, t);
 
-        u.sunsetFactor = clamp01(sunset);
-        u.nightFactor = clamp01(night);
-        u.hazeDensity = hazeDensity;
-        u.cloudCoverage = cloudCoverage;
-        u.cloudDensity = cloudDensity;
-        u.cloudAltLow = cloudAltLow;
-        u.cloudWindSpeed = cloudWindSpeed;
-        u.cloudGenus = cloudGenus;
-        // Per-genus physical vertical depth anchored at Y=192
-        u.cloudThick = switch (cloudGenus) {
-            case 1 -> 340.0f;  // Cumulus Congestus: tall cauliflower turrets
-            case 2 -> 500.0f;  // Cumulonimbus: giant thunderhead + anvil top
-            case 3 -> 220.0f;  // Lenticular: stacked smooth saucer lenses
-            case 4 -> 105.0f;  // Stratocumulus: rolling low bumpy deck
-            case 5 -> 85.0f;   // Stratus: soft uniform overcast layer
-            case 6 -> 190.0f;  // Nimbostratus: dark storm deck + rain curtain
-            case 0 -> 165.0f;  // Cumulus: classic fluffy fair-weather puffs
-            default -> 120.0f; // High/Mid 2D layers (7..11)
-        };
+        u.sunsetFactor    = clamp01(golden);
+        u.duskFactor      = clamp01(dusk * (0.72f + 0.48f * mood));
+        u.twilightDark    = clamp01(twiDark);
+        u.nightFactor     = clamp01(night);        u.spectrumMood    = mood;
+        u.cloudSizeMult   = cloudSize;
+        u.crepuscularRays = crepuscularRays;
+        u.hazeDensity     = hazeDensity;
+        u.cloudCoverage   = cloudCoverage;
+        u.cloudDensity    = cloudDensity;
+        u.cloudAltLow     = cloudAltLow;
+        u.cloudWindSpeed  = cloudWindSpeed;
+        u.cloudGenus      = cloudGenus;
 
-        // Blend Day -> Golden -> Night
+        // Blend palette across Midday -> Golden -> Pink/Magenta Dusk -> Blue Hour -> Night
         mix3(u.skyZenith, DAY_ZENITH, GOLD_ZENITH, u.sunsetFactor);
         mix3(u.skyMid, DAY_MID, GOLD_MID, u.sunsetFactor);
         mix3(u.skyHorizon, DAY_HORIZ, GOLD_HORIZ, u.sunsetFactor);
         mix3(u.skyHorizonWarm, DAY_HWARM, GOLD_HWARM, u.sunsetFactor);
         mix3(u.sunColor, DAY_SUN, GOLD_SUN, u.sunsetFactor);
+
+        // Mood shifts Sunset/Dusk warmth toward deeper coral-pink/rose-magenta
+        float moodPush = clamp01((mood - 0.35f) * 1.15f) * Math.max(u.sunsetFactor, dusk);
+        u.skyMid.set(
+            Math.min(1.0f, u.skyMid.x + 0.06f * moodPush),
+            Math.max(0.0f, u.skyMid.y - 0.10f * moodPush),
+            Math.min(1.0f, u.skyMid.z + 0.16f * moodPush)
+        );
+        u.skyHorizon.set(
+            Math.min(1.0f, u.skyHorizon.x + 0.04f * moodPush),
+            Math.max(0.0f, u.skyHorizon.y - 0.12f * moodPush),
+            Math.min(1.0f, u.skyHorizon.z + 0.22f * moodPush)
+        );
+
+        mix3(u.skyZenith, u.skyZenith, DUSK_ZENITH, clamp01(dusk));
+        mix3(u.skyMid, u.skyMid, DUSK_MID, clamp01(dusk));
+        mix3(u.skyHorizon, u.skyHorizon, DUSK_HORIZ, clamp01(dusk));
+        mix3(u.skyHorizonWarm, u.skyHorizonWarm, DUSK_HWARM, clamp01(dusk));
+        mix3(u.sunColor, u.sunColor, DUSK_SUN, clamp01(dusk));
+
+        mix3(u.skyZenith, u.skyZenith, BLUE_ZENITH, blueHour);
+        mix3(u.skyMid, u.skyMid, BLUE_MID, blueHour);
+        mix3(u.skyHorizon, u.skyHorizon, BLUE_HORIZ, blueHour);
+        mix3(u.skyHorizonWarm, u.skyHorizonWarm, BLUE_HWARM, blueHour);
+        mix3(u.sunColor, u.sunColor, BLUE_SUN, blueHour);
 
         mix3(u.skyZenith, u.skyZenith, NIGHT_ZENITH, u.nightFactor);
         mix3(u.skyMid, u.skyMid, NIGHT_MID, u.nightFactor);
