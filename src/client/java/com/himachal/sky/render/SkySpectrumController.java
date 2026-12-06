@@ -19,7 +19,8 @@ public class SkySpectrumController {
         "Altostratus",
         "Cirrocumulus",
         "Cirrostratus (22 Halo)",
-        "Cirrus"
+        "Cirrus",
+        "Realistic Weather (Auto)"
     };
 
     public boolean syncWorldTime = true;
@@ -29,7 +30,18 @@ public class SkySpectrumController {
     public float hazeDensity = 0.55f;    // 0..1
     public float cloudAltLow = 192.0f;   // 128..420 (vanilla = 192)
     public float cloudWindSpeed = 6.5f;  // 0..25
-    public int cloudGenus = 0;           // 0..11 matching GENUS_NAMES
+    public int cloudGenus = 12;          // Default: Realistic Weather (Auto)
+    public int autoRerollCount = 0;      // Increments to force a new multi-layer Auto regime
+    public String activeRegimeName = "Fair Cumulus + Cirrus";
+
+    public void rerollAutoRegime() {
+        cloudGenus = 12;
+        autoRerollCount++;
+    }
+
+    // Live horizon fog color synchronized with BackgroundRendererMixin (sRGB)
+    public final Vector3f activeFogColor = new Vector3f(0.55f, 0.72f, 0.90f);
+    public boolean fogColorReady = false;
 
     // Palette anchors (sRGB)
     private static final Vector3f DAY_ZENITH   = new Vector3f(0.28f, 0.52f, 0.82f);
@@ -44,10 +56,10 @@ public class SkySpectrumController {
     private static final Vector3f GOLD_HWARM   = new Vector3f(1.00f, 0.66f, 0.32f);
     private static final Vector3f GOLD_SUN     = new Vector3f(1.00f, 0.68f, 0.36f);
 
-    private static final Vector3f NIGHT_ZENITH = new Vector3f(0.03f, 0.05f, 0.11f);
-    private static final Vector3f NIGHT_MID    = new Vector3f(0.06f, 0.09f, 0.17f);
-    private static final Vector3f NIGHT_HORIZ  = new Vector3f(0.10f, 0.14f, 0.23f);
-    private static final Vector3f NIGHT_HWARM  = new Vector3f(0.14f, 0.17f, 0.26f);
+    private static final Vector3f NIGHT_ZENITH = new Vector3f(0.06f, 0.09f, 0.18f);
+    private static final Vector3f NIGHT_MID    = new Vector3f(0.10f, 0.15f, 0.27f);
+    private static final Vector3f NIGHT_HORIZ  = new Vector3f(0.12f, 0.17f, 0.27f);
+    private static final Vector3f NIGHT_HWARM  = new Vector3f(0.16f, 0.20f, 0.30f);
     private static final Vector3f NIGHT_SUN    = new Vector3f(0.45f, 0.55f, 0.78f);
 
     private static float clamp01(float v) {

@@ -32,6 +32,18 @@ uniform sampler2D uCloudWeatherMap;
 uniform sampler3D uCloudBase3D;
 uniform sampler3D uCloudDetail3D;
 uniform sampler3D uCumulusHero3D;
+uniform sampler2D uMidClouds2D;
+uniform sampler2D uHighClouds2D;
+uniform int uLowGenus;
+uniform float uLowAlt;
+uniform float uLowCov;
+uniform int uMidGenus;
+uniform float uMidAlt;
+uniform float uMidOpacity;
+uniform int uHighGenus;
+uniform float uHighAlt;
+uniform float uHighOpacity;
+uniform float uStormDarken;
 
 const float PLANET_R = 45000.0;
 const float PI = 3.14159265;
@@ -145,7 +157,7 @@ float cumulusMultiScatter(float opticalDepth, float cosTheta) {
     return acc;
 }
 
-float cumulusSampleCell(vec3 localPos, vec3 invHalfScale, mat2 rotXZ, vec2 mirrorXZ, vec3 warpOff, bool doDetail) {
+float cumulusSampleCell(vec3 localPos, vec3 invHalfScale, mat2 rotXZ, vec2 mirrorXZ, vec3 warpOff, vec4 chanMask, bool doDetail) {
     vec2 rXZ = (rotXZ * localPos.xz) * mirrorXZ;
     vec3 uvw = vec3(
         rXZ.x * invHalfScale.x * 0.5 + 0.5,
@@ -155,7 +167,7 @@ float cumulusSampleCell(vec3 localPos, vec3 invHalfScale, mat2 rotXZ, vec2 mirro
     if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) {
         return 0.0;
     }
-    float d = texture(uCumulusHero3D, uvw).r;
+    float d = dot(texture(uCumulusHero3D, uvw), chanMask);
     if (doDetail && d > 0.005) {
         // Subtle per-cell 3D Worley edge erosion breaks up identical silhouettes while keeping 0 borders intact
         float det = texture(uCloudDetail3D, uvw * 2.6 + warpOff).r;
@@ -164,9 +176,12 @@ float cumulusSampleCell(vec3 localPos, vec3 invHalfScale, mat2 rotXZ, vec2 mirro
     return d;
 }
 
-vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
-    float baseY = uCloudAltLow;
-    float topY  = baseY + uCloudScaleMeters.y * 1.34;
+vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin, int genus, float baseY, float coverage) {
+    float maxLayerH = (genus == 2) ? (410.0 * 1.25)
+                    : (genus == 1) ? (350.0 * 1.32)
+                    : (genus == 4) ? (140.0 * 1.32)
+                    : (uCloudScaleMeters.y * 1.34);
+    float topY  = baseY + maxLayerH;
 
     if (ro.y < baseY && rd.y <= 0.004) return vec4(0.0, 0.0, 0.0, 1.0);
     if (ro.y > topY  && rd.y >= -0.004) return vec4(0.0, 0.0, 0.0, 1.0);
@@ -175,7 +190,8 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
     float tSlab0 = (baseY - ro.y) / safeRy;
     float tSlab1 = (topY  - ro.y) / safeRy;
     float tLayerEnter = max(min(tSlab0, tSlab1), 0.0);
-    float tLayerExit  = min(max(tSlab0, tSlab1), 6500.0);
+    float maxFarDist  = (genus == 2) ? 10500.0 : (genus == 1 ? 8500.0 : 6800.0);
+    float tLayerExit  = min(max(tSlab0, tSlab1), maxFarDist);
     if (tLayerExit <= tLayerEnter) return vec4(0.0, 0.0, 0.0, 1.0);
 
     float cellSize = max(uCloudCellSize, 400.0);
@@ -196,12 +212,58 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
     float jitter = ignHash(gl_FragCoord.xy);
     float cosTheta = dot(rd, sunDir);
     float sunVis = smoothstep(-0.08, 0.05, sunDir.y) * (1.0 - uNightFactor * 0.92);
-    // Balanced exposure so sunlit crests stay crisp instead of blowing out to flat white
-    vec3 sunRadiance  = uSunLin * 1.48 * sunVis;
-    vec3 skyZenithCol = mix(uAmbientLin * 0.82, vec3(0.68, 0.80, 0.96), 0.24) * (1.0 - uNightFactor * 0.82);
-    vec3 skyUnderCol  = mix(uAmbientLin * 0.18, horizonLin * 0.26, 0.24) * (1.0 - uNightFactor * 0.85);
+    // Physically calibrated linear moonlight (prevents glowing outlines after sRGB gamma)
+    vec3 moonDir = -sunDir;
+    float cosMoon = dot(rd, moonDir);
+    float moonVis = smoothstep(0.02, 0.25, moonDir.y) * uNightFactor;
+    vec3 moonRad = vec3(0.055, 0.075, 0.120) * moonVis;
+
+    float stormMood = (genus == 2) ? 0.84 : 1.0;
+    vec3 sunRadiance  = uSunLin * 1.48 * stormMood * sunVis;
+    vec3 nightAmb = vec3(0.014, 0.022, 0.042) * uNightFactor;
+    vec3 skyZenithCol = mix(uAmbientLin * 0.82, vec3(0.68, 0.80, 0.96), 0.24) * stormMood * (1.0 - uNightFactor * 0.82) + nightAmb * 1.6;
+    vec3 skyUnderCol  = mix(uAmbientLin * 0.18, horizonLin * 0.26, 0.24) * (genus == 2 ? 0.65 : 1.0) * (1.0 - uNightFactor * 0.85) + nightAmb * 0.7;
 
     const float sunFrac[6] = float[6](0.025, 0.06, 0.12, 0.22, 0.38, 0.65);
+    // Verified per-channel scales & density multipliers across all 4 isolated VDB packs
+    const vec3 CUMULUS_SCALES[4] = vec3[4](
+        vec3(289.75, 151.52, 420.0), // R: cloud_02 (wide balanced)
+        vec3(219.61, 108.47, 310.0), // G: cloud_05 (compact dome)
+        vec3(237.09, 151.19, 390.0), // B: cloud_09 (twin-turret)
+        vec3(258.75, 140.16, 460.0)  // A: cloud_10 (elongated bank)
+    );
+    const float CUMULUS_DENS[4] = float[4](0.16, 0.17, 0.16, 0.15);
+
+    const vec3 CONGESTUS_SCALES[4] = vec3[4](
+        vec3(357.66, 340.0, 526.04), // R: cloud_03 (single-column tower)
+        vec3(278.07, 310.0, 537.61), // G: cloud_01 (twin-turret tower)
+        vec3(289.24, 350.0, 528.65), // B: cloud_08 (massive congestus)
+        vec3(355.76, 290.0, 533.07)  // A: cloud_04 (wind-sheared turret)
+    );
+    const float CONGESTUS_DENS[4] = float[4](0.13, 0.13, 0.125, 0.135);
+
+    const vec3 CB_SCALES[4] = vec3[4](
+        vec3(560.0, 390.0, 660.0), // R: wide_anvil
+        vec3(500.0, 370.0, 680.0), // G: sheared_anvil
+        vec3(580.0, 410.0, 620.0), // B: flared_tower
+        vec3(520.0, 400.0, 640.0)  // A: multi_lobe_storm
+    );
+    const float CB_DENS[4] = float[4](0.14, 0.14, 0.135, 0.14);
+
+    const vec3 SC_SCALES[4] = vec3[4](
+        vec3(640.0, 125.0, 560.0), // R: rolling_bank
+        vec3(660.0, 105.0, 580.0), // G: patchy_gaps
+        vec3(720.0, 115.0, 380.0), // B: wind_roll_street
+        vec3(620.0, 140.0, 580.0)  // A: heavy_prefrontal
+    );
+    const float SC_DENS[4] = float[4](0.145, 0.135, 0.14, 0.165);
+
+    const vec4 VAR_MASKS[4] = vec4[4](
+        vec4(1.0, 0.0, 0.0, 0.0),
+        vec4(0.0, 1.0, 0.0, 0.0),
+        vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(0.0, 0.0, 0.0, 1.0)
+    );
 
     vec3 totalScat = vec3(0.0);
     float totalT = 1.0;
@@ -211,7 +273,8 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
         if (totalT < 0.015) break;
 
         vec3 rnd = cumulusHash32(cell);
-        if (rnd.x <= uCloudCoverage) {
+        float spawnCov = (genus == 4) ? clamp(coverage + 0.18, 0.0, 0.96) : coverage;
+        if (rnd.x <= spawnCov) {
             float angle = rnd.y * 6.28318530718;
             mat2 rotXZ = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
 
@@ -219,13 +282,29 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
             vec2 mirrorXZ = vec2(rnd2.z > 0.5 ? 1.0 : -1.0, fract(rnd.x * 31.7) > 0.5 ? 1.0 : -1.0);
             vec3 warpOff = vec3(rnd.z, rnd2.x, rnd2.y);
 
+            // Uniform 0..3 variant selection independent of uCloudCoverage
+            int varIdx = int(floor(fract(rnd2.x * 11.3 + rnd2.y * 23.7 + rnd.z * 7.1) * 4.0)) & 3;
+            vec4 chanMask = VAR_MASKS[varIdx];
+            float baseDens;
+            vec3 baseScale;
+            if (genus == 1) {
+                baseDens = CONGESTUS_DENS[varIdx]; baseScale = CONGESTUS_SCALES[varIdx];
+            } else if (genus == 2) {
+                baseDens = CB_DENS[varIdx]; baseScale = CB_SCALES[varIdx];
+            } else if (genus == 4) {
+                baseDens = SC_DENS[varIdx]; baseScale = SC_SCALES[varIdx];
+            } else {
+                baseDens = CUMULUS_DENS[varIdx]; baseScale = CUMULUS_SCALES[varIdx];
+            }
+            float cellDensMult = uCloudDensityMult * (baseDens / 0.16);
+
             // Non-uniform 3D stretching creates flatter, wider, and taller variations per cell
             vec3 scaleJitter = vec3(
                 mix(0.76, 1.24, rnd.z),
                 mix(0.72, 1.30, rnd2.x),
                 mix(0.76, 1.24, rnd2.y)
             );
-            vec3 cloudScale = uCloudScaleMeters * scaleJitter;
+            vec3 cloudScale = baseScale * scaleJitter;
             vec3 invHalf = 2.0 / cloudScale;
 
             // Strictly bound cloud + jitter inside its DDA cell (eliminates grazing boundary clips)
@@ -260,8 +339,8 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                     float t = tStart + (float(i) + 0.5 * jitter) * ds;
                     vec3 localP = (ro + rd * t) - cellOrigin;
                     float nearFade = smoothstep(0.0, 24.0, t);
-                    float d = cumulusSampleCell(localP, invHalf, rotXZ, mirrorXZ, warpOff, true) * nearFade;
-                    float sigmaT = d * uCloudDensityMult;
+                    float d = cumulusSampleCell(localP, invHalf, rotXZ, mirrorXZ, warpOff, chanMask, true) * nearFade;
+                    float sigmaT = d * cellDensMult;
                     if (sigmaT <= 1e-4) continue;
 
                     float od = 0.0;
@@ -272,13 +351,14 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                         float stepW = sDist - prevDist;
                         prevDist = sDist;
                         vec3 sp = localP + sunDir * midDist;
-                        od += cumulusSampleCell(sp, invHalf, rotXZ, mirrorXZ, warpOff, false) * uCloudDensityMult * stepW;
+                        od += cumulusSampleCell(sp, invHalf, rotXZ, mirrorXZ, warpOff, chanMask, false) * cellDensMult * stepW;
                     }
 
                     // Stronger optical-depth contrast preserves cauliflower bump shadows
                     float ms = cumulusMultiScatter(od * 1.32, cosTheta);
                     float silverBoost = 1.0 + 0.28 * pow(max(cosTheta, 0.0), 6.0) * exp(-od * 0.85);
-                    vec3 direct = sunRadiance * (ms * 4.0 * PI) * silverBoost;
+                    float moonPhase = 0.65 + 0.35 * hgPhase(cosMoon, 0.45);
+                    vec3 direct = sunRadiance * (ms * 4.0 * PI) * silverBoost + moonRad * moonPhase * exp(-od * 0.55);
                     float hFrac = clamp(localP.y / cloudScale.y, 0.0, 1.0);
                     vec3 ambient = mix(skyUnderCol, skyZenithCol, pow(hFrac, 0.72))
                                  * (0.22 + 0.78 * exp(-od * 0.65));
@@ -292,10 +372,11 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
                 }
 
                 // Smooth distance dissolve + far horizon fade so clouds never pop at tLayerExit
-                float farFade = smoothstep(6400.0, 4600.0, tStart);
+                float farFade = smoothstep(maxFarDist - 100.0, maxFarDist - 1900.0, tStart);
                 float cloudOpacity = (1.0 - cloudT) * farFade;
                 cloudT = 1.0 - cloudOpacity;
-                float aerial = exp(-tStart * 0.00028);
+                float aerialK = (genus == 2) ? 0.00015 : (genus == 1 ? 0.00020 : 0.00028);
+                float aerial = exp(-tStart * aerialK);
                 vec3 blendedCloud = mix(horizonLin * cloudOpacity, cloudScat * farFade, aerial);
                 totalScat += totalT * blendedCloud;
                 totalT *= cloudT;
@@ -316,6 +397,93 @@ vec4 renderCumulusHeroLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
     }
 
     return vec4(totalScat, totalT);
+}
+
+// ============================================================================
+// SEAMLESS 3D OVERCAST VDB RAYMARCHER (Genus 5: Stratus, Genus 6: Nimbostratus)
+// ============================================================================
+float sampleOvercastVdb(vec3 p, float yLow, float thick, bool isNimbo) {
+    float h = (p.y - yLow) / max(thick, 1.0);
+    if (h <= 0.0 || h >= 1.0) return 0.0;
+
+    float tile = isNimbo ? 1150.0 : 980.0;
+    vec2 uvXZ = (p.xz + uCloudWind.xz * 0.45) / tile;
+    vec4 s = texture(uCumulusHero3D, vec3(uvXZ.x, h, uvXZ.y));
+    // Blend the 2 variants per genus using a slow macro drift
+    float blend = 0.5 + 0.5 * sin(uvXZ.x * 1.7 + uvXZ.y * 1.3);
+    float d = isNimbo ? mix(s.b, s.a, blend) : mix(s.r, s.g, blend);
+    if (isNimbo && d > 0.01) {
+        // Carve turbulent dark storm underbelly texture so Nimbostratus never looks like a flat grey sheet
+        float det = texture(uCloudDetail3D, vec3(uvXZ.x * 3.8, h * 2.2, uvXZ.y * 3.8)).r;
+        d = clamp(d * mix(0.65, 1.28, det), 0.0, 1.0);
+    }
+    return d;
+}
+
+vec4 renderOvercastVdbLayer(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin, bool isNimbo, float yLow, float deckCov) {
+    float thick = isNimbo ? 220.0 : 100.0;
+    float yHigh = yLow + thick;
+
+    if (ro.y < yLow && rd.y <= 0.005) return vec4(0.0, 0.0, 0.0, 1.0);
+    if (ro.y > yHigh && rd.y >= -0.005) return vec4(0.0, 0.0, 0.0, 1.0);
+
+    float safeRy = abs(rd.y) > 1e-5 ? rd.y : (rd.y >= 0.0 ? 1e-5 : -1e-5);
+    float t0 = (yLow  - ro.y) / safeRy;
+    float t1 = (yHigh - ro.y) / safeRy;
+    float tNear = max(min(t0, t1), 0.0);
+    float tFar  = min(max(t0, t1), 5200.0);
+    if (tFar <= tNear) return vec4(0.0, 0.0, 0.0, 1.0);
+
+    const int STEPS = 48;
+    float ds = (tFar - tNear) / float(STEPS);
+    float jitter = ignHash(gl_FragCoord.xy);
+    float cosTheta = dot(rd, sunDir);
+    float sunVis = smoothstep(-0.08, 0.05, sunDir.y) * (1.0 - uNightFactor * 0.92);
+
+    float baseDens = (isNimbo ? 0.125 : 0.053) * (uCloudDensityMult / 0.16) * clamp(deckCov, 0.08, 1.0);
+    float mood = isNimbo ? 0.58 : 0.92;
+    vec3 stormHoriz = isNimbo ? mix(horizonLin, vec3(0.14, 0.17, 0.22) * (1.0 - uNightFactor * 0.85), 0.72) : horizonLin;
+    vec3 nightAmb = vec3(0.012, 0.018, 0.035) * uNightFactor;
+    vec3 sunRad = uSunLin * 1.35 * mood * sunVis;
+    vec3 skyTop = mix(uAmbientLin * 0.80, vec3(0.76, 0.82, 0.90), 0.30) * mood * (1.0 - uNightFactor * 0.82) + nightAmb * 1.4;
+    vec3 skyBot = mix(uAmbientLin * 0.22, stormHoriz * 0.42, 0.40) * (isNimbo ? 0.55 : 0.85) * (1.0 - uNightFactor * 0.84) + nightAmb * 0.7;
+
+    const float sunFrac[5] = float[5](0.06, 0.16, 0.32, 0.55, 0.85);
+    vec3 accum = vec3(0.0);
+    float trans = 1.0;
+
+    for (int i = 0; i < STEPS; ++i) {
+        if (trans < 0.015) break;
+        float t = tNear + (float(i) + 0.5 * jitter) * ds;
+        vec3 p = ro + rd * t;
+        float d = sampleOvercastVdb(p, yLow, thick, isNimbo) * smoothstep(0.0, 24.0, t);
+        float sigmaT = d * baseDens;
+        if (sigmaT <= 1e-4) continue;
+
+        float od = 0.0;
+        float prevD = 0.0;
+        for (int s = 0; s < 5; ++s) {
+            float sd = sunFrac[s] * thick * 1.15;
+            float mid = 0.5 * (prevD + sd);
+            float w = sd - prevD;
+            prevD = sd;
+            od += sampleOvercastVdb(p + sunDir * mid, yLow, thick, isNimbo) * baseDens * w;
+        }
+
+        float ms = cumulusMultiScatter(od * 1.15, cosTheta);
+        vec3 direct = sunRad * (ms * 4.0 * PI);
+        float hFrac = clamp((p.y - yLow) / thick, 0.0, 1.0);
+        vec3 ambient = mix(skyBot, skyTop, pow(hFrac, 0.8)) * (0.28 + 0.72 * exp(-od * 0.55));
+
+        vec3 lum = (direct + ambient) * sigmaT;
+        float stepT = exp(-sigmaT * ds);
+        accum += trans * ((lum - lum * stepT) / max(sigmaT, 1e-5));
+        trans *= stepT;
+    }
+
+    float aerial = exp(-tNear * 0.00032);
+    vec3 finalCol = mix(stormHoriz * (1.0 - trans), accum, aerial);
+    return vec4(finalCol, trans);
 }
 
 // ============================================================================
@@ -481,70 +649,63 @@ float marchSunOpticalDepth(vec3 p, vec3 ro, vec3 sunDir, float yLow, float yHigh
 }
 
 // ============================================================================
-// LAYER C: Crisp High/Mid 2D Shells (Altocumulus, Altostratus, Cirro*, Cirrus)
+// LAYER C: Baked 1024x1024 High/Mid 2D Cloud Maps (Genera 7..11)
 // ============================================================================
-float evalHighPattern(vec2 xz, int genus) {
+vec2 sampleHighMidMap(vec2 xz, int genus) {
     vec2 w = uCloudWind.xz * 1.4;
     if (genus == 7) {
-        // ALTOCUMULUS: dappled cellular mid-level puffs
-        vec2 uv = (xz + w * 0.6) * 0.00038;
-        float c1 = texture(uCloudWeatherMap, uv).g;
-        float c2 = texture(uCloudWeatherMap, uv * 2.3 + vec2(0.17, 0.41)).b;
-        float macro = texture(uCloudWeatherMap, uv * 0.35).a;
-        float puffs = smoothstep(0.32, 0.78, c1 * 0.60 + c2 * 0.40);
-        return puffs * smoothstep(clamp(0.75 - uCloudCoverage * 0.85, 0.05, 0.7), 0.85, macro);
+        // ALTOCUMULUS: mid_clouds_1024_rgba.png (R = density, G = dome height)
+        vec4 m = texture(uMidClouds2D, (xz + w * 0.55) / 3200.0);
+        return vec2(m.r, m.g);
     } else if (genus == 8) {
-        // ALTOSTRATUS: smooth directional ribbed wave bands
-        vec2 uv = (xz + w * 0.5) * 0.00018;
-        float warp = texture(uCloudWeatherMap, uv * 1.4).a * 1.6;
-        float bands = 0.5 + 0.5 * sin(uv.x * 26.0 + uv.y * 8.0 + warp * 5.0);
-        float veil = texture(uCloudWeatherMap, uv * 0.8 + vec2(0.0, warp * 0.12)).r;
-        return clamp(mix(0.42, 0.92, bands * 0.65 + veil * 0.35) * (0.55 + uCloudCoverage * 0.55), 0.0, 0.92);
+        // ALTOSTRATUS: mid_clouds_1024_rgba.png (B = density, A = fibrous wave detail)
+        vec4 m = texture(uMidClouds2D, (xz + w * 0.45) / 4800.0);
+        return vec2(clamp(m.b * (0.82 + 0.36 * m.a), 0.0, 1.0), m.b);
     } else if (genus == 9) {
-        // CIRROCUMULUS: fine regular mackerel-sky grid of tiny ripples
-        vec2 uv = (xz + w) * 0.00072;
-        float wave = 0.5 + 0.5 * sin(uv.x * 16.0 + texture(uCloudWeatherMap, uv * 0.4).a * 3.5);
-        float cells = texture(uCloudWeatherMap, uv * vec2(1.4, 1.9)).b;
-        float fine = texture(uCloudWeatherMap, uv * 3.2).g;
-        float grid = smoothstep(0.38, 0.78, cells * 0.55 + fine * 0.25 + wave * 0.25);
-        float patchMask = smoothstep(clamp(0.65 - uCloudCoverage * 0.7, 0.05, 0.6), 0.82, texture(uCloudWeatherMap, uv * 0.22).a);
-        return grid * patchMask;
+        // CIRROCUMULUS: high_clouds_1024_rgba.png (R = mackerel sky)
+        float r = texture(uHighClouds2D, (xz + w * 0.85) / 4200.0).r;
+        return vec2(r, r);
     } else if (genus == 10) {
-        // CIRROSTRATUS: thin translucent wispy ice sheet
-        vec2 uv = (xz + w * 1.3) * 0.00011;
-        float n1 = texture(uCloudWeatherMap, uv * vec2(1.0, 2.2)).a;
-        float n2 = texture(uCloudWeatherMap, uv * 2.5 + vec2(n1 * 0.2, 0.0)).g;
-        return clamp(0.18 + (n1 * 0.6 + n2 * 0.4) * 0.38, 0.0, 0.62);
+        // CIRROSTRATUS: high_clouds_1024_rgba.png (G = smooth milky veil)
+        float g = texture(uHighClouds2D, (xz + w * 1.10) / 6200.0).g;
+        return vec2(g, g);
     } else {
-        // CIRRUS (11): feathery domain-warped wind-swept ice streaks
-        vec2 uv = (xz + w * 1.5) * 0.00011;
-        float curl = texture(uCloudWeatherMap, uv * 1.1).a;
-        vec2 warped = uv * vec2(0.85, 3.2) + vec2(curl * 0.45, -curl * 0.28);
-        float f1 = texture(uCloudWeatherMap, warped).b;
-        float f2 = texture(uCloudWeatherMap, warped * 2.4 + vec2(f1 * 0.25, -f1 * 0.18)).g;
-        float f3 = texture(uCloudWeatherMap, warped * 5.1).b;
-        float streaks = smoothstep(0.50, 0.88, f1 * 0.50 + f2 * 0.35 + f3 * 0.15);
-        float macro = smoothstep(clamp(0.70 - uCloudCoverage * 0.75, 0.05, 0.65), 0.85, curl);
-        return streaks * macro;
+        // CIRRUS (11): high_clouds_1024_rgba.png (B = primary filaments, A = secondary wisps)
+        vec4 h = texture(uHighClouds2D, (xz + w * 1.35) / 5600.0);
+        float c = clamp(h.b + h.a * 0.55, 0.0, 1.0);
+        return vec2(c, h.b);
     }
 }
 
-vec4 evalHighCloudLayer(vec3 ro, vec3 rd, vec3 sunDir, float cosTheta, vec3 horizLin, int genus, float opacityMult) {
-    if (rd.y <= 0.025) return vec4(0.0, 0.0, 0.0, 1.0);
-    float yLayer = (genus <= 8) ? 720.0 : 1250.0;
-    float t = (yLayer - ro.y) / rd.y;
+// Curved planetary shell intersection prevents horizon stretching on 2D mid/high layers
+float intersectSkyShell(float camY, float rdy, float layerY) {
+    if (camY >= layerY || rdy <= 0.01) return -1.0;
+    float r0 = PLANET_R + camY;
+    float r1 = PLANET_R + layerY;
+    float b = r0 * rdy;
+    float c = r0 * r0 - r1 * r1;
+    float disc = b * b - c;
+    return (disc > 0.0) ? (-b + sqrt(disc)) : -1.0;
+}
+
+vec4 evalHighCloudLayer(vec3 ro, vec3 rd, vec3 sunDir, float cosTheta, vec3 horizLin, int genus, float yLayer, float opacityMult) {
+    float baseOp = (genus == 7) ? 0.92  : (genus == 8 ? 0.78  : (genus == 9 ? 0.82   : (genus == 10 ? 0.52   : 0.88)));
+    float t = intersectSkyShell(ro.y, rd.y, yLayer);
     if (t <= 0.0 || t > 22000.0) return vec4(0.0, 0.0, 0.0, 1.0);
 
     vec2 xz = ro.xz + rd.xz * t;
-    float d = evalHighPattern(xz, genus);
+    vec2 dh = sampleHighMidMap(xz, genus);
+    float d = dh.x;
     // 2-tap sun-direction height bump shading for crisp 3D lighting on high/mid clouds
-    float dSun = evalHighPattern(xz + sunDir.xz * 42.0, genus);
-    float lit = clamp(0.62 + (d - dSun) * 2.4, 0.18, 1.35);
+    float hSun = sampleHighMidMap(xz + sunDir.xz * 55.0, genus).y;
+    float lit = clamp(0.68 + (dh.y - hSun) * 2.6, 0.22, 1.35);
 
     float sunVis = smoothstep(-0.08, 0.05, sunDir.y) * (1.0 - uNightFactor * 0.90);
     float phase = 0.65 + 0.45 * hgPhase(cosTheta, 0.58);
-    vec3 direct = uSunLin * lit * phase * 1.15 * sunVis;
-    vec3 amb = mix(uAmbientLin * 0.70, vec3(0.85, 0.90, 0.98), 0.35) * (1.0 - uNightFactor * 0.82);
+    // Calibrated linear moonlight keeps high cirrus/altocumulus soft at night
+    vec3 moonLit = vec3(0.035, 0.050, 0.085) * smoothstep(0.02, 0.25, -sunDir.y) * uNightFactor;
+    vec3 direct = uSunLin * lit * phase * 1.15 * sunVis + moonLit;
+    vec3 amb = mix(uAmbientLin * 0.70, vec3(0.85, 0.90, 0.98), 0.35) * (1.0 - uNightFactor * 0.86) + vec3(0.010, 0.016, 0.032) * uNightFactor;
     vec3 col = direct + amb;
 
     // Real 22-degree ice-crystal solar halo for Cirrostratus (genus 10)
@@ -558,7 +719,8 @@ vec4 evalHighCloudLayer(vec3 ro, vec3 rd, vec3 sunDir, float cosTheta, vec3 hori
     }
 
     float fade = smoothstep(0.025, 0.14, rd.y) * exp(-t * 0.000085);
-    float alpha = clamp(d * opacityMult * fade, 0.0, 0.94);
+    float nightAlpha = mix(1.0, 0.78, uNightFactor);
+    float alpha = clamp(d * baseOp * opacityMult * nightAlpha * fade, 0.0, 0.94);
     vec3 finalCol = mix(horizLin, col, exp(-t * 0.000095));
     return vec4(finalCol * alpha, 1.0 - alpha);
 }
@@ -576,17 +738,69 @@ vec4 evalRainCurtains(vec3 ro, vec3 rd, float yLow, vec3 horizLin) {
     return vec4(rainCol * alpha, 1.0 - alpha);
 }
 
+
+vec4 evalHighCloudLayer(vec3 ro, vec3 rd, vec3 sunDir, float cosTheta, vec3 horizLin, int genus, float opacityMult) {
+    float yLayer = (genus == 7) ? 640.0 : (genus == 8 ? 580.0 : (genus == 9 ? 1200.0 : (genus == 10 ? 1160.0 : 1320.0)));
+    return evalHighCloudLayer(ro, rd, sunDir, cosTheta, horizLin, genus, yLayer, opacityMult);
+}
+
 vec4 raymarchClouds(vec3 ro, vec3 rd, vec3 sunDir, vec3 horizonLin) {
     float cosTheta = dot(rd, sunDir);
 
-    // Genus 0 (Cumulus): Baked JangaFX fluid-simulated 128^3 VDB hero volume
-    if (uCloudGenus == 0) {
-        return renderCumulusHeroLayer(ro, rd, sunDir, horizonLin);
+    // Genus 12 (Realistic Weather Auto): Dynamic multi-layer synoptic regimes
+    if (uCloudGenus == 12) {
+        vec3 col = vec3(0.0);
+        float trans = 1.0;
+
+        if (uLowGenus == 0 || uLowGenus == 1 || uLowGenus == 2 || uLowGenus == 4) {
+            vec4 low = renderCumulusHeroLayer(ro, rd, sunDir, horizonLin, uLowGenus, uLowAlt, uLowCov);
+            col = low.rgb;
+            trans = low.a;
+        } else if (uLowGenus == 5 || uLowGenus == 6) {
+            vec4 deck = renderOvercastVdbLayer(ro, rd, sunDir, horizonLin, uLowGenus == 6, uLowAlt, uLowCov);
+            if (uLowGenus == 6) {
+                vec3 stormH = mix(horizonLin, vec3(0.14, 0.17, 0.22) * (1.0 - uNightFactor * 0.85), 0.72);
+                vec4 rain = evalRainCurtains(ro, rd, uLowAlt, stormH);
+                float rainFade = smoothstep(0.25, 0.90, uLowCov);
+                deck = vec4(rain.rgb * 0.65 * rainFade + deck.rgb * mix(1.0, rain.a, rainFade), deck.a * mix(1.0, rain.a, rainFade));
+            }
+            col = deck.rgb;
+            trans = deck.a;
+        }
+
+        if (trans > 0.04 && uMidGenus >= 7 && uMidOpacity > 0.01) {
+            vec4 mid = evalHighCloudLayer(ro, rd, sunDir, cosTheta, horizonLin, uMidGenus, uMidAlt, uMidOpacity);
+            col += trans * mid.rgb;
+            trans *= mid.a;
+        }
+        if (trans > 0.04 && uHighGenus >= 9 && uHighOpacity > 0.01) {
+            vec4 high = evalHighCloudLayer(ro, rd, sunDir, cosTheta, horizonLin, uHighGenus, uHighAlt, uHighOpacity);
+            col += trans * high.rgb;
+            trans *= high.a;
+        }
+        return vec4(col, trans);
     }
 
-    // High/Mid 2D genera (7..11): Altocumulus, Altostratus, Cirrocumulus, Cirrostratus, Cirrus
+    // Isolated 3D VDB Packs: Cumulus (0), Congestus (1), Cumulonimbus (2), Stratocumulus (4)
+    if (uCloudGenus == 0 || uCloudGenus == 1 || uCloudGenus == 2 || uCloudGenus == 4) {
+        return renderCumulusHeroLayer(ro, rd, sunDir, horizonLin, uCloudGenus, uCloudAltLow, uCloudCoverage);
+    }
+
+    // Seamless 3D Overcast VDB Pack: Stratus (5) & Nimbostratus (6)
+    if (uCloudGenus == 5 || uCloudGenus == 6) {
+        vec4 deck = renderOvercastVdbLayer(ro, rd, sunDir, horizonLin, uCloudGenus == 6, uCloudAltLow, clamp(uCloudCoverage + 0.35, 0.25, 1.0));
+        if (uCloudGenus == 6) {
+            vec3 stormH = mix(horizonLin, vec3(0.14, 0.17, 0.22) * (1.0 - uNightFactor * 0.85), 0.72);
+            vec4 rain = evalRainCurtains(ro, rd, uCloudAltLow, stormH);
+            return vec4(rain.rgb * 0.65 + deck.rgb * rain.a, deck.a * rain.a);
+        }
+        return deck;
+    }
+
+    // Baked 1024x1024 2D Cloud Maps (7..11): Altocumulus, Altostratus, Cirrocumulus, Cirrostratus, Cirrus
     if (uCloudGenus >= 7) {
-        return evalHighCloudLayer(ro, rd, sunDir, cosTheta, horizonLin, uCloudGenus, 0.92);
+        float manualY = (uCloudGenus == 7) ? 640.0 : (uCloudGenus == 8 ? 580.0 : (uCloudGenus == 9 ? 1200.0 : (uCloudGenus == 10 ? 1160.0 : 1320.0)));
+        return evalHighCloudLayer(ro, rd, sunDir, cosTheta, horizonLin, uCloudGenus, manualY, 1.0);
     }
 
     float yLow = uCloudAltLow;
@@ -703,6 +917,15 @@ void main() {
     // Ground-haze shading below the horizon so flying at Y=192 never shows a blinding white void
     skyCol = mix(skyCol, mix(uSkyMid * 0.58, horizDirCol * 0.72, 0.5), smoothstep(0.0, -0.30, rd.y));
 
+    // Smooth twilight horizon belt right after sunset so sky matches Minecraft's warm terrain fog
+    float twilightBand = smoothstep(-0.22, -0.02, sun.y) * smoothstep(0.12, -0.02, sun.y);
+    float horizMask = exp(-abs(rd.y) * 9.0);
+    skyCol += vec3(0.55, 0.28, 0.16) * twilightBand * horizMask * 0.65;
+    // Overcast storm sky darkening for Nimbostratus (eliminates bright white horizon gap)
+    if (uStormDarken > 0.01) {
+        skyCol = mix(skyCol, vec3(0.28, 0.32, 0.38) * (1.0 - uNightFactor * 0.88), uStormDarken * 0.78);
+    }
+
     float sunCos = dot(rd, sun);
     float sunDot = max(sunCos, 0.0);
     float sd2 = sunDot * sunDot;
@@ -728,6 +951,6 @@ void main() {
     vec3 horizLin = pow(max(horizDirCol, vec3(0.0)), vec3(2.2));
     vec4 clouds = raymarchClouds(uCamPos, rd, sun, horizLin);
     vec3 hdrCol = skyLin * clouds.a + clouds.rgb;
-    vec3 mapped = acesFilm(hdrCol * 0.94);
+    vec3 mapped = acesFilm(hdrCol * mix(0.94, 1.35, uNightFactor));
     fragColor = vec4(pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }

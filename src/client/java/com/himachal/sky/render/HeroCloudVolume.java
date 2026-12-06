@@ -11,17 +11,29 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 
 /**
- * Loads a baked 128^3 R8 fluid-simulated VDB cloud volume (.bin) into a GL_TEXTURE_3D.
+ * Loads a baked 128^3 fluid-simulated VDB cloud volume (.bin) into a GL_TEXTURE_3D.
+ * Supports 1-channel R8 (2 MB) or 4-channel RGBA8 variant packs (8 MB).
  */
 public class HeroCloudVolume {
     public static final int DIM = 128;
-    public static final int EXPECTED_BYTES = DIM * DIM * DIM;
 
     private final String resourcePath;
+    private final int channels;
+    private final boolean repeatXZ;
     private int textureId = 0;
 
     public HeroCloudVolume(String resourcePath) {
+        this(resourcePath, 1, false);
+    }
+
+    public HeroCloudVolume(String resourcePath, int channels) {
+        this(resourcePath, channels, false);
+    }
+
+    public HeroCloudVolume(String resourcePath, int channels, boolean repeatXZ) {
         this.resourcePath = resourcePath;
+        this.channels = (channels == 4) ? 4 : 1;
+        this.repeatXZ = repeatXZ;
     }
 
     public void ensureInit() {
@@ -32,7 +44,7 @@ public class HeroCloudVolume {
             if (in == null) {
                 throw new RuntimeException(
                     "Missing baked cloud volume: " + resourcePath +
-                    " (copy cumulus_hero_128.bin into src/main/resources" + resourcePath + ")"
+                    " (copy the .bin into src/main/resources" + resourcePath + ")"
                 );
             }
             raw = in.readAllBytes();
@@ -40,13 +52,17 @@ public class HeroCloudVolume {
             throw new RuntimeException("Failed to read cloud volume: " + resourcePath, e);
         }
 
-        if (raw.length != EXPECTED_BYTES) {
+        int expectedBytes = DIM * DIM * DIM * channels;
+        if (raw.length != expectedBytes) {
             throw new RuntimeException(
-                "Invalid volume size for " + resourcePath + ": got " + raw.length + " bytes, expected " + EXPECTED_BYTES
+                "Invalid volume size for " + resourcePath + ": got " + raw.length + " bytes, expected " + expectedBytes
             );
         }
 
-        ByteBuffer buf = MemoryUtil.memAlloc(EXPECTED_BYTES);
+        int internalFormat = (channels == 4) ? GL11.GL_RGBA8 : GL30.GL_R8;
+        int pixelFormat = (channels == 4) ? GL11.GL_RGBA : GL11.GL_RED;
+
+        ByteBuffer buf = MemoryUtil.memAlloc(expectedBytes);
         try {
             buf.put(raw).flip();
 
@@ -54,18 +70,18 @@ public class HeroCloudVolume {
             GL11.glBindTexture(GL12.GL_TEXTURE_3D, textureId);
             GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
             GL12.glTexImage3D(
-                GL12.GL_TEXTURE_3D, 0, GL30.GL_R8,
+                GL12.GL_TEXTURE_3D, 0, internalFormat,
                 DIM, DIM, DIM, 0,
-                GL11.GL_RED, GL11.GL_UNSIGNED_BYTE, buf
+                pixelFormat, GL11.GL_UNSIGNED_BYTE, buf
             );
             GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
 
-            // Linear filtering + CLAMP_TO_EDGE preserves the 3-voxel zero border cleanly
+            int wrapXZ = repeatXZ ? GL11.GL_REPEAT : GL12.GL_CLAMP_TO_EDGE;
             GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
             GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
-            GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+            GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_WRAP_S, wrapXZ);
             GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-            GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_R, GL12.GL_CLAMP_TO_EDGE);
+            GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_R, wrapXZ);
             GL11.glBindTexture(GL12.GL_TEXTURE_3D, 0);
         } finally {
             MemoryUtil.memFree(buf);

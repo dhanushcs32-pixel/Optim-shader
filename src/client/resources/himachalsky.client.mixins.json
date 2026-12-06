@@ -1,11 +1,12 @@
 {
-  "required": true,
-  "package": "com.himachal.sky.mixin",
-  "compatibilityLevel": "JAVA_21",
-  "client": [
-    "WorldRendererMixin"
-  ],
-  "injectors": {
-    "defaultRequire": 1
-  }
+    "required":  true,
+    "package":  "com.himachal.sky.mixin",
+    "compatibilityLevel":  "JAVA_21",
+    "client":  [
+                   "WorldRendererMixin",
+                   "BackgroundRendererMixin"
+               ],
+    "injectors":  {
+                      "defaultRequire":  1
+                  }
 }

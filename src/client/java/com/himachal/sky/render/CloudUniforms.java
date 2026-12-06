@@ -32,6 +32,18 @@ public class CloudUniforms {
     public float heroDensityBase = 0.16f;
     public float heroCellSize = 820.0f;
 
+    // Multi-layer meteorological weather regime state (from CloudWeatherSystem)
+    public int lowGenus = 0;
+    public float lowAlt = 210.0f;
+    public float lowCov = 0.44f;
+    public int midGenus = 7;
+    public float midAlt = 640.0f;
+    public float midOp = 0.16f;
+    public int highGenus = 11;
+    public float highAlt = 1320.0f;
+    public float highOp = 0.38f;
+    public float stormDarken = 0.0f;
+
     // Precomputed linear lighting & wind state
     private final Vector3f sunLin = new Vector3f();
     private final Vector3f ambientLin = new Vector3f();
@@ -91,6 +103,24 @@ public class CloudUniforms {
         // Hero VDB uniforms (density slider scales around verified 0.16 baseline)
         shader.setUniform3f("uCloudScaleMeters", heroScaleMeters.x, heroScaleMeters.y, heroScaleMeters.z);
         shader.setUniform1f("uCloudDensityMult", heroDensityBase * (cloudDensity / 0.055f));
-        shader.setUniform1f("uCloudCellSize", heroCellSize);
+        int effectiveLow = (cloudGenus == 12) ? lowGenus : cloudGenus;
+        float activeCellSize = switch (effectiveLow) {
+            case 1 -> 1050.0f; // Cumulus Congestus
+            case 2 -> 1380.0f; // Cumulonimbus (620-680m wide anvils)
+            case 4 -> 920.0f;  // Stratocumulus (620-720m wide rolling banks)
+            default -> heroCellSize;
+        };
+        shader.setUniform1f("uCloudCellSize", activeCellSize);
+
+        shader.setUniform1i("uLowGenus", lowGenus);
+        shader.setUniform1f("uLowAlt", lowAlt);
+        shader.setUniform1f("uLowCov", lowCov);
+        shader.setUniform1i("uMidGenus", midGenus);
+        shader.setUniform1f("uMidAlt", midAlt);
+        shader.setUniform1f("uMidOpacity", midOp);
+        shader.setUniform1i("uHighGenus", highGenus);
+        shader.setUniform1f("uHighAlt", highAlt);
+        shader.setUniform1f("uHighOpacity", highOp);
+        shader.setUniform1f("uStormDarken", stormDarken);
     }
 }

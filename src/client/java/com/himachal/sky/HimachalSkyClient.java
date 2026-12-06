@@ -12,7 +12,7 @@ import net.minecraft.client.util.InputUtil;
 import org.lwjgl.glfw.GLFW;
 
 public class HimachalSkyClient implements ClientModInitializer {
-    private static final SkySpectrumController SPECTRUM = new SkySpectrumController();
+    public static final SkySpectrumController SPECTRUM = new SkySpectrumController();
     private static final SkyRenderer SKY_RENDERER = new SkyRenderer(SPECTRUM);
     private static KeyBinding openMenuKey;
 
