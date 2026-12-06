@@ -49,6 +49,25 @@ public class SkySpectrumController {
     public int wetMode = 0;               // 0 = Auto, 1 = Force Wet, 2 = Dry
 
     public int spectrumRevision = 0;      // Bumps on UI drag/preset so cloud TAA responds immediately
+    public float cloudSeedX = 0.0f;
+    public float cloudSeedZ = 0.0f;
+    public float cloudSeedHash = 0.0f;
+    public float windAngleDeg = 112.0f;
+    private long lastObservedMcTime = Long.MIN_VALUE;
+
+    public SkySpectrumController() {
+        randomizeCloudLayout();
+    }
+
+    public void randomizeCloudLayout() {
+        var rng = java.util.concurrent.ThreadLocalRandom.current();
+        cloudSeedX = (rng.nextFloat() - 0.5f) * 80000.0f;
+        cloudSeedZ = (rng.nextFloat() - 0.5f) * 80000.0f;
+        cloudSeedHash = rng.nextFloat() * 997.0f;
+        windAngleDeg = rng.nextFloat() * 360.0f;
+        cloudWindSpeed = 4.5f + rng.nextFloat() * 5.0f;
+        spectrumRevision++;
+    }
     private long lastPlayNanos = 0L;
 
     public void notifySpectrumEdited() { spectrumRevision++; }
@@ -110,7 +129,7 @@ public class SkySpectrumController {
     public void rerollAutoRegime() {
         cloudGenus = GENUS_AUTO;
         autoRerollCount++;
-        spectrumRevision++;
+        randomizeCloudLayout();
     }
 
     public void toggleTestStormFront() {
@@ -297,54 +316,89 @@ public class SkySpectrumController {
         }
         lastPlayNanos = now;
 
+        // If player runs /time set or sleeps in a bed, automatically re-sync to vanilla cycle
+        if (world != null) {
+            long rawTod = world.getTimeOfDay();
+            if (lastObservedMcTime != Long.MIN_VALUE && !syncWorldTime && !playCycle) {
+                if (Math.abs(rawTod - lastObservedMcTime) > 80L) {
+                    syncWorldTime = true;
+                }
+            }
+            lastObservedMcTime = rawTod;
+        }
+
         float sunY, sunX;
+        float golden, dusk, blueHour, night, twiDark;
+        float mood = clamp01(spectrumMood);
+
         if (world != null) {
             long mcTicks = Math.floorMod(world.getTimeOfDay(), 24000L);
             float mcSunY = (float) Math.sin((mcTicks / 24000.0) * Math.PI * 2.0);
             u.mcVanillaNight = clamp01(1.0f - smoothstep(-0.16f, 0.08f, mcSunY));
             u.moonPhase = world.getMoonPhase();
+
             if (syncWorldTime) {
                 timeHours = ((mcTicks / 1000.0f) + 6.0f) % 24.0f;
-                double ang = ((timeHours - 6.0) / 24.0) * Math.PI * 2.0;
+                double ang = (mcTicks / 24000.0) * Math.PI * 2.0;
                 sunY = (float) Math.sin(ang);
                 sunX = (float) Math.cos(ang);
-                // Map solar elevation smoothly onto 0..1 funnel timeNorm (0 = high noon, 0.58 = sunset, 1 = midnight)
-                timeNorm = clamp01((0.88f - sunY) / 1.48f);
+
+                boolean isEvening = (mcTicks >= 6000L && mcTicks < 18000L);
+                // 1:1 vanilla Minecraft diurnal mapping (crisp golden sunrise, bright day, golden->rose sunset, full night by 13300)
+                if (!isEvening) {
+                    // Morning / Dawn (18000 -> 24000 -> 6000)
+                    golden   = smoothstep(-0.14f, 0.06f, sunY) * (1.0f - smoothstep(0.18f, 0.42f, sunY));
+                    dusk     = smoothstep(-0.18f, -0.02f, sunY) * (1.0f - smoothstep(0.06f, 0.22f, sunY)) * 0.35f;
+                    blueHour = smoothstep(-0.28f, -0.14f, sunY) * (1.0f - smoothstep(-0.08f, 0.04f, sunY));
+                    night    = 1.0f - smoothstep(-0.24f, -0.08f, sunY);
+                    twiDark  = 1.0f - smoothstep(-0.20f, 0.14f, sunY);
+                } else {
+                    // Afternoon -> Sunset -> Dusk -> Night (6000 -> 18000)
+                    golden   = (1.0f - smoothstep(0.12f, 0.42f, sunY)) * smoothstep(-0.14f, 0.06f, sunY);
+                    dusk     = (1.0f - smoothstep(-0.04f, 0.14f, sunY)) * smoothstep(-0.24f, -0.08f, sunY);
+                    blueHour = (1.0f - smoothstep(-0.14f, -0.02f, sunY)) * smoothstep(-0.30f, -0.16f, sunY);
+                    night    = 1.0f - smoothstep(-0.26f, -0.10f, sunY);
+                    twiDark  = 1.0f - smoothstep(-0.22f, 0.12f, sunY);
+                }
+                timeNorm = clamp01(night * 0.96f + blueHour * 0.80f + dusk * 0.66f + golden * 0.42f);
             } else {
-                // Non-linear perceptual mapping from funnel timeNorm (0..1) -> solar angle (noon -> golden -> dusk -> midnight)
-                float elevDeg = (timeNorm < 0.62f)
-                    ? (68.0f - (timeNorm / 0.62f) * 65.0f)
-                    : (3.0f - ((timeNorm - 0.62f) / 0.38f) * 35.0f);
+                float t = clamp01(timeNorm);
+                float elevDeg = (t < 0.62f)
+                    ? (68.0f - (t / 0.62f) * 65.0f)
+                    : (3.0f - ((t - 0.62f) / 0.38f) * 35.0f);
                 double rad = Math.toRadians(elevDeg);
                 sunY = (float) Math.sin(rad);
                 sunX = -(float) Math.cos(rad);
-                timeHours = (12.0f + timeNorm * 10.5f) % 24.0f;
+                timeHours = (12.0f + t * 10.5f) % 24.0f;
+
+                golden   = smoothstep(0.20f, 0.43f, t) * (1.0f - smoothstep(0.54f, 0.68f, t));
+                dusk     = smoothstep(0.46f, 0.64f, t) * (1.0f - smoothstep(0.76f, 0.88f, t));
+                blueHour = smoothstep(0.68f, 0.82f, t) * (1.0f - smoothstep(0.89f, 0.96f, t));
+                night    = smoothstep(0.78f, 0.94f, t);
+                twiDark  = smoothstep(0.45f, 0.88f, t);
             }
         } else {
             u.mcVanillaNight = 0.0f;
             u.moonPhase = 0;
-            float elevDeg = 68.0f - timeNorm * 100.0f;
-            double rad = Math.toRadians(elevDeg);
+            float t = clamp01(timeNorm);
+            double rad = Math.toRadians(68.0f - t * 100.0f);
             sunY = (float) Math.sin(rad);
             sunX = -(float) Math.cos(rad);
-            timeHours = (12.0f + timeNorm * 10.5f) % 24.0f;
+            timeHours = (12.0f + t * 10.5f) % 24.0f;
+            golden   = smoothstep(0.20f, 0.43f, t) * (1.0f - smoothstep(0.54f, 0.68f, t));
+            dusk     = smoothstep(0.46f, 0.64f, t) * (1.0f - smoothstep(0.76f, 0.88f, t));
+            blueHour = smoothstep(0.68f, 0.82f, t) * (1.0f - smoothstep(0.89f, 0.96f, t));
+            night    = smoothstep(0.78f, 0.94f, t);
+            twiDark  = smoothstep(0.45f, 0.88f, t);
         }
 
         u.sunDir.set(sunX, sunY, 0.36f).normalize();
-
-        // Progressive darkening starts right after Golden (~0.45) -> Dusk -> Blue Hour -> Night
-        float t = clamp01(timeNorm);
-        float mood = clamp01(spectrumMood);
-        float golden   = smoothstep(0.20f, 0.43f, t) * (1.0f - smoothstep(0.54f, 0.68f, t));
-        float dusk     = smoothstep(0.46f, 0.64f, t) * (1.0f - smoothstep(0.76f, 0.88f, t));
-        float blueHour = smoothstep(0.68f, 0.82f, t) * (1.0f - smoothstep(0.89f, 0.96f, t));
-        float night    = smoothstep(0.78f, 0.94f, t);
-        float twiDark  = smoothstep(0.45f, 0.88f, t);
-
+        u.manualSpectrum  = syncWorldTime ? 0.0f : 1.0f;
         u.sunsetFactor    = clamp01(golden);
         u.duskFactor      = clamp01(dusk * (0.72f + 0.48f * mood));
         u.twilightDark    = clamp01(twiDark);
-        u.nightFactor     = clamp01(night);        u.spectrumMood    = mood;
+        u.nightFactor     = clamp01(night);
+        u.spectrumMood    = mood;
         u.cloudSizeMult   = cloudSize;
         u.crepuscularRays = crepuscularRays;
         u.hazeDensity     = hazeDensity;
@@ -353,15 +407,19 @@ public class SkySpectrumController {
         u.cloudAltLow     = cloudAltLow;
         u.cloudWindSpeed  = cloudWindSpeed;
         u.cloudGenus      = cloudGenus;
+        u.cloudSeedX      = cloudSeedX;
+        u.cloudSeedZ      = cloudSeedZ;
+        u.cloudSeedHash   = cloudSeedHash;
+        double wRad = Math.toRadians(windAngleDeg);
+        u.windDirX = (float) Math.cos(wRad);
+        u.windDirZ = (float) Math.sin(wRad);
 
-        // Blend palette across Midday -> Golden -> Pink/Magenta Dusk -> Blue Hour -> Night
         mix3(u.skyZenith, DAY_ZENITH, GOLD_ZENITH, u.sunsetFactor);
         mix3(u.skyMid, DAY_MID, GOLD_MID, u.sunsetFactor);
         mix3(u.skyHorizon, DAY_HORIZ, GOLD_HORIZ, u.sunsetFactor);
         mix3(u.skyHorizonWarm, DAY_HWARM, GOLD_HWARM, u.sunsetFactor);
         mix3(u.sunColor, DAY_SUN, GOLD_SUN, u.sunsetFactor);
 
-        // Mood shifts Sunset/Dusk warmth toward deeper coral-pink/rose-magenta
         float moodPush = clamp01((mood - 0.35f) * 1.15f) * Math.max(u.sunsetFactor, dusk);
         u.skyMid.set(
             Math.min(1.0f, u.skyMid.x + 0.06f * moodPush),

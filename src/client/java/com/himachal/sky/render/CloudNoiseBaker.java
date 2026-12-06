@@ -195,9 +195,9 @@ public final class CloudNoiseBaker {
                             if (d2 < minD2) minD2 = d2;
                         }
                     }
-                    // True 3D hemisphere profile sqrt(1 - r^2): plump rounded cotton dome with tight creases
-                    float r = Math.min(1.0f, (float) Math.sqrt(minD2) * 1.06f);
-                    out[idx++] = (float) Math.sqrt(Math.max(0.0f, 1.0f - r * r));
+                    // C1-smooth inverted smoothstep dome: broad plump top & crease-free valley (zero pixel grit)
+                    float r = Math.min(1.0f, (float) Math.sqrt(minD2) * 1.02f);
+                    out[idx++] = 1.0f - r * r * (3.0f - 2.0f * r);
                 }
             }
         }
@@ -226,7 +226,7 @@ public final class CloudNoiseBaker {
 
         byte[] data = new byte[n];
         for (int i = 0; i < n; i++) {
-            float fbm = w4[i] * 0.56f + w8[i] * 0.29f + w16[i] * 0.15f;
+            float fbm = w4[i] * 0.72f + w8[i] * 0.28f;
             data[i] = (byte) Math.round(fbm * 255.0f);
         }
         return data;

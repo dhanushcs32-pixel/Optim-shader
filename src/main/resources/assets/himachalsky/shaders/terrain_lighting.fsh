@@ -10,7 +10,6 @@ uniform sampler2D uWorldHeightmap;
 uniform mat4 uProj;
 uniform mat4 uInvProj;
 uniform mat4 uInvViewMat;
-uniform mat4 uFullInvViewProj;
 
 uniform vec3 uCamPos;
 uniform vec3 uSunDir;
@@ -20,7 +19,6 @@ uniform float uDuskFactor;
 uniform float uTwilightDark;
 uniform vec2 uDepthLin;
 uniform float uNightFactor;
-uniform float uMcVanillaNight;
 uniform float uStormDarken;
 
 uniform vec2 uShadowCenterXZ;
@@ -56,12 +54,6 @@ vec3 reconstructViewPos(vec2 uv, float depth) {
     vec4 clip = vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
     vec4 v = uInvProj * clip;
     return v.xyz / v.w;
-}
-
-vec3 reconstructWorldRel(vec2 uv, float depth) {
-    vec4 clip = vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-    vec4 w = uFullInvViewProj * clip;
-    return w.xyz / w.w;
 }
 
 float fetchDepth(ivec2 pix, ivec2 maxPix) {
@@ -101,10 +93,13 @@ float computeGTAO(vec2 uv, vec3 vPos, vec3 vNorm, float viewDist, float jitter, 
     float aspect = uFullInvRes.x / max(uFullInvRes.y, 1e-6);
     float aoAcc = 0.0;
 
+    float phi0 = jitter * (PI * 0.5);
+    float cPhi0 = cos(phi0), sPhi0 = sin(phi0);
     for (int s = 0; s < 2; ++s) {
-        float phi = (float(s) + jitter) * (PI * 0.5);
-        vec2 dir2D = vec2(cos(phi) * aspect, sin(phi));
-        vec3 sliceDir = normalize(vec3(cos(phi), sin(phi), 0.0));
+        float cPhi = (s == 0) ? cPhi0 : -sPhi0;
+        float sPhi = (s == 0) ? sPhi0 :  cPhi0;
+        vec2 dir2D = vec2(cPhi * aspect, sPhi);
+        vec3 sliceDir = vec3(cPhi, sPhi, 0.0);
         vec3 orthoDir = sliceDir - viewDir * dot(sliceDir, viewDir);
         vec3 axis = normalize(cross(orthoDir, viewDir));
         vec3 projNorm = vNorm - axis * dot(vNorm, axis);
@@ -176,7 +171,7 @@ float computeSSSS(vec3 vPos, vec3 vNorm, float viewDist, float nDotL, float jitt
     vec2 fullSizeF = vec2(fullSize);
     float maxDist = clamp(viewDist * 0.14, 1.6, 6.5);
     float slopeBias = (1.0 - clamp(nDotL, 0.0, 1.0)) * 0.09;
-    float bias = 0.085 + viewDist * 0.008 + slopeBias;
+    float bias = 0.11 + viewDist * 0.010 + slopeBias;
     vec3 rayOrigin = vPos + vNorm * bias;
     float minDelta = 0.11 + viewDist * 0.007;
     float maxThickness = 0.32 + viewDist * 0.025;
@@ -212,7 +207,6 @@ float computeSSSS(vec3 vPos, vec3 vNorm, float viewDist, float nDotL, float jitt
 }
 
 void main() {
-    // Exact integer texelFetch + matching texel-center UV eliminates GL_NEAREST boundary Moire stripes
     ivec2 fullSize = textureSize(uSceneDepthTex, 0);
     ivec2 maxPix   = fullSize - ivec2(1);
     ivec2 fullPix  = clamp(ivec2(vUv * vec2(fullSize)), ivec2(0), maxPix);
@@ -220,16 +214,19 @@ void main() {
 
     float depth = texelFetch(uSceneDepthTex, fullPix, 0).r;
     if (depth >= 0.9999) {
-        vec3 baseNightSky = mix(vec3(0.11, 0.16, 0.28), vec3(0.24, 0.31, 0.48), uMcVanillaNight);
-        float dimAmt = max(uNightFactor, uTwilightDark * 0.88);
-        vec3 dimTint = mix(vec3(0.56, 0.36, 0.52), baseNightSky, smoothstep(0.25, 0.92, dimAmt));
-        fragColor = vec4(mix(vec3(1.0), dimTint, dimAmt), 1.0);
+        fragColor = vec4(1.0);
         return;
     }
 
     vec3 vPos = reconstructViewPos(exactUv, depth);
     float viewDist = -vPos.z;
     float depthPack = sqrt(clamp(viewDist / 256.0, 0.0, 1.0));
+
+    // Lossless early-out for fully fogged horizon chunks (skips normals, PCF cloud shadows, GTAO & SSSS!)
+    if (viewDist >= uFogFar) {
+        fragColor = vec4(1.0, 1.0, 1.0, depthPack);
+        return;
+    }
 
     float dL = fetchDepth(fullPix + ivec2(-1,  0), maxPix);
     float dR = fetchDepth(fullPix + ivec2( 1,  0), maxPix);
@@ -243,20 +240,19 @@ void main() {
     vec3 ddx = (abs(pR.z - vPos.z) < abs(vPos.z - pL.z)) ? (pR - vPos) : (vPos - pL);
     vec3 ddy = (abs(pU.z - vPos.z) < abs(vPos.z - pD.z)) ? (pU - vPos) : (vPos - pD);
     vec3 vNorm = normalize(cross(ddx, ddy));
+    if (dot(vNorm, -vPos) < 0.0) vNorm = -vNorm;
     vec3 wNorm = normalize(mat3(uInvViewMat) * vNorm);
 
-    vec3 worldPos = uCamPos + reconstructWorldRel(exactUv, depth);
+    // Reuse vPos instead of second matrix unprojection + division
+    vec3 worldPos = uCamPos + (uInvViewMat * vec4(vPos, 1.0)).xyz;
     vec3 sun = normalize(uSunDir);
 
-        // Outdoor sky-exposure + torch/block-light mask (leaves & logs skipped in solidTopY!)
     vec2 hmRel = (worldPos.xz - uHeightCenterXZ) / uHeightSpan;
     float skyExposed = 1.0;
-    float blockLight = 0.0;
     if (abs(hmRel.x) < 0.48 && abs(hmRel.y) < 0.48) {
-        vec2 hm = texture(uWorldHeightmap, hmRel + 0.5).rg;
-        if (hm.r > -500.0) {
-            skyExposed = smoothstep(hm.r - 3.8, hm.r - 0.8, worldPos.y);
-            blockLight = hm.g;
+        float surfY = texture(uWorldHeightmap, hmRel + 0.5).r;
+        if (surfY > -500.0) {
+            skyExposed = smoothstep(surfY - 3.8, surfY - 0.8, worldPos.y);
         }
     }
     float outdoorSunMask = skyExposed * smoothstep(-0.35, 0.05, wNorm.y);
@@ -282,21 +278,18 @@ void main() {
     vec3 cloudShadowTint = mix(vec3(0.42, 0.48, 0.62), vec3(0.42, 0.36, 0.52), uSunsetFactor);
     vec3 contactTint     = mix(vec3(0.68, 0.73, 0.82), vec3(0.62, 0.56, 0.68), uSunsetFactor);
 
-    // Local shadow/AO multiplier fades gently at horizon fog
     vec3 localMult = mix(vec3(1.0), cloudShadowTint, clamp(cloudShadowAmt * 0.96, 0.0, 0.96));
     localMult *= mix(vec3(1.0), contactTint, clamp(ssssAmt * 0.78, 0.0, 0.78));
-    localMult *= mix(vec3(0.86, 0.90, 0.96), vec3(1.0), ao) * mix(0.70, 1.0, ao);
+    localMult *= mix(vec3(0.90, 0.93, 0.98), vec3(1.0), ao) * mix(0.78, 1.0, ao);
 
-    // Himachal Valley IBL: Golden V-Notch sunlight & Pink/Purple Dusk sky-dome irradiance on trees, grass & cliffs
     if (uSunsetFactor > 0.01) {
         float directGold = uSunsetFactor * sunVis * outdoorSunMask * sunFacing * cloudVis * (1.0 - uStormDarken * 0.78);
         float skyGold = uSunsetFactor * skyExposed * (0.45 + 0.55 * clamp(wNorm.y, 0.0, 1.0));
         localMult *= mix(vec3(1.0), vec3(1.16, 0.84, 0.62), directGold * 0.82);
-        localMult *= mix(vec3(1.0), vec3(1.04, 0.78, 0.74), skyGold * 0.42);
+        localMult *= mix(vec3(1.0), vec3(1.06, 0.86, 0.68), skyGold * 0.38);
     }
     if (uDuskFactor > 0.01) {
-        // Luminous rose-pink & violet sky-dome hemisphere tint (matches Himachal Dusk valley look!)
-        float duskHemi = uDuskFactor * skyExposed * (0.55 + 0.45 * clamp(wNorm.y, 0.0, 1.0)) * (1.0 - uStormDarken * 0.55);
+        float duskHemi = uDuskFactor * skyExposed * (0.55 + 0.45 * clamp(wNorm.y, 0.0, 1.0)) * (1.0 - uStormDarken * 0.55) * (1.0 - uTwilightDark * 0.40);
         vec3 duskTint = mix(vec3(0.84, 0.48, 0.76), vec3(1.06, 0.62, 0.86), clamp(dot(wNorm, sun) * 0.5 + 0.5, 0.0, 1.0));
         localMult *= mix(vec3(1.0), duskTint, duskHemi * 0.82);
     }
@@ -304,19 +297,6 @@ void main() {
     float fogT = clamp((viewDist - uFogStart) / max(uFogFar - uFogStart, 1.0), 0.0, 1.0);
     fogT = fogT * fogT * (3.0 - 2.0 * fogT);
     vec3 finalMult = mix(localMult, vec3(1.0), fogT);
-
-    float dimFactor = max(uNightFactor, uTwilightDark * 0.88);
-    if (dimFactor > 0.01) {
-        vec3 moonDir = normalize(-sun);
-        float moonFacing = clamp(dot(wNorm, moonDir) * 0.5 + 0.5, 0.0, 1.0);
-        vec3 baseNight = mix(vec3(0.11, 0.16, 0.28), vec3(0.24, 0.31, 0.48), uMcVanillaNight);
-        vec3 duskShade = mix(vec3(0.56, 0.38, 0.50), vec3(0.28, 0.22, 0.38), smoothstep(0.20, 0.72, uTwilightDark));
-        vec3 gradeCol  = mix(duskShade, baseNight, smoothstep(0.45, 0.96, dimFactor));
-        gradeCol *= mix(0.82, 1.15, moonFacing) * mix(1.0, 0.65, uStormDarken);
-        float torchProtect = smoothstep(0.08, 0.52, blockLight);
-        float dimAmt = dimFactor * skyExposed * (1.0 - torchProtect) * (1.0 - fogT * 0.85);
-        finalMult *= mix(vec3(1.0), gradeCol, dimAmt);
-    }
 
     fragColor = vec4(finalMult, depthPack);
 }

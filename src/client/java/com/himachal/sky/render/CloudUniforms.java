@@ -16,6 +16,12 @@ public class CloudUniforms {
     public float sunsetFactor = 0.0f;
     public float duskFactor = 0.0f;
     public float twilightDark = 0.0f;
+    public float manualSpectrum = 0.0f;
+    public float cloudSeedX = 0.0f;
+    public float cloudSeedZ = 0.0f;
+    public float cloudSeedHash = 0.0f;
+    public float windDirX = 0.92f;
+    public float windDirZ = 0.39f;
     public float spectrumMood = 0.54f;
     public float cloudSizeMult = 1.10f;
     public float crepuscularRays = 0.72f;
@@ -95,6 +101,8 @@ public class CloudUniforms {
         shader.setUniform1f("uSunsetFactor", sunsetFactor);
         shader.setUniform1f("uDuskFactor", duskFactor);
         shader.setUniform1f("uTwilightDark", twilightDark);
+        shader.setUniform1f("uManualSpectrum", manualSpectrum);
+        shader.setUniform3f("uCloudSeed", cloudSeedX, cloudSeedZ, cloudSeedHash);
         shader.setUniform1f("uSpectrumMood", spectrumMood);
         shader.setUniform1f("uCloudSizeMult", cloudSizeMult);
         shader.setUniform1f("uCrepuscularRays", crepuscularRays);

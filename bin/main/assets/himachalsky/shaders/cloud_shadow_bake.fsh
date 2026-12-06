@@ -12,6 +12,8 @@ uniform float uCloudCoverage;
 uniform float uCloudDensityMult;
 uniform float uCloudCellSize;
 uniform vec3 uCloudScaleMeters;
+uniform float uCloudSizeMult;
+uniform vec3 uCloudSeed;
 
 uniform int uLowGenus;
 uniform float uLowAlt;
@@ -36,7 +38,10 @@ uniform sampler2D uMidClouds2D;
 uniform sampler3D uStormHero3D;
 uniform sampler3D uOvercastHero3D;
 
-const vec2 STORM_WIND_DIR = vec2(0.93473, 0.35536);
+vec2 getStormWindDir() {
+    float l2 = dot(uCloudWind.xz, uCloudWind.xz);
+    return (l2 > 1e-4) ? (uCloudWind.xz * inversesqrt(l2)) : vec2(0.93473, 0.35536);
+}
 
 vec3 cumulusHash32(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
@@ -46,15 +51,15 @@ vec3 cumulusHash32(vec2 p) {
 
 float evalOrganicRainFront(vec2 worldXZ, vec2 camXZ) {
     float warp = (texture(uCloudWeatherMap, (worldXZ - uCloudWind.xz * 0.35) * 0.00014).a - 0.5) * 3200.0;
-    float distBehind = (uFrontLead + warp) - dot(worldXZ - camXZ, STORM_WIND_DIR);
+    float distBehind = (uFrontLead + warp) - dot(worldXZ - camXZ, getStormWindDir());
     float spatial = smoothstep(-900.0, 2400.0, distBehind) * uFrontStrength;
     return clamp(max(spatial, uRainMorph), 0.0, 1.0);
 }
 
-// Evaluates isolated 3D VDB Hero optical depth along a slanted sun ray (4 taps)
 float evalHeroCloudOD(vec3 pBase, vec3 sunDir, int genus, float baseY, float coverage, bool rainHandoff) {
     float cellSize = max(uCloudCellSize, 400.0);
-    float layerH = (genus == 1) ? 490.0 : (genus == 3 ? 270.0 : 165.0);
+    float cSz = clamp(uCloudSizeMult > 0.01 ? uCloudSizeMult : 1.0, 0.6, 1.8);
+    float layerH = ((genus == 1) ? 490.0 : (genus == 3 ? 270.0 : 165.0)) * cSz;
     float pathLen = layerH / max(sunDir.y, 0.14);
     float ds = pathLen * 0.25;
 
@@ -86,12 +91,14 @@ float evalHeroCloudOD(vec3 pBase, vec3 sunDir, int genus, float baseY, float cov
                    : (genus == 1) ? clamp(coverage * 0.72, 0.18, 0.42)
                    : coverage;
     float jitterAmt = (genus == 3) ? 0.10 : 0.26;
+    vec2 seedCellOff = floor(uCloudSeed.xy * 0.01);
     float od = 0.0;
 
     for (int i = 0; i < 4; ++i) {
         vec3 p = pBase + sunDir * (fracSteps[i] * pathLen);
         vec2 cell = floor((p.xz - uCloudWind.xz) / cellSize);
-        vec3 rnd = cumulusHash32(cell);
+        vec2 seededCell = cell + seedCellOff;
+        vec3 rnd = cumulusHash32(seededCell);
         if (rnd.x > spawnCov) continue;
 
         vec2 cellCenterXZ = (cell + 0.5) * cellSize + (rnd.yz - 0.5) * (cellSize * jitterAmt) + uCloudWind.xz;
@@ -99,7 +106,7 @@ float evalHeroCloudOD(vec3 pBase, vec3 sunDir, int genus, float baseY, float cov
         float cellKeep = 1.0 - smoothstep(0.18, 0.78, cellRain);
         if (cellKeep <= 0.02) continue;
 
-        vec3 rnd2 = cumulusHash32(cell + vec2(43.1, 79.7));
+        vec3 rnd2 = cumulusHash32(seededCell + vec2(43.1, 79.7) + uCloudSeed.z);
         int varIdx = int(floor(fract(rnd2.x * 11.3 + rnd2.y * 23.7 + rnd.z * 7.1) * 4.0)) & 3;
         float baseDens = (genus == 1) ? CONGESTUS_DENS[varIdx] : (genus == 3 ? SC_DENS[varIdx] : CUMULUS_DENS[varIdx]);
         vec3 baseScale = (genus == 1) ? CONGESTUS_SCALES[varIdx] : (genus == 3 ? SC_SCALES[varIdx] : CUMULUS_SCALES[varIdx]);
@@ -107,11 +114,12 @@ float evalHeroCloudOD(vec3 pBase, vec3 sunDir, int genus, float baseY, float cov
         vec3 stretch = (genus == 3)
             ? vec3(mix(0.95, 1.12, rnd.z), mix(0.90, 1.12, rnd2.z), mix(0.95, 1.12, rnd2.x))
             : vec3(mix(0.84, 1.18, rnd.z), mix(0.86, 1.16, rnd2.z), mix(0.84, 1.18, rnd2.x));
-        vec3 cloudScale = baseScale * stretch * (1.0 + cellRain * 0.25);
+        vec3 cloudScale = baseScale * stretch * cSz * (1.0 + cellRain * 0.25);
         float cellBaseY = baseY + (rnd2.z - 0.5) * (genus == 3 ? 12.0 : 22.0);
 
         float angle = rnd.y * 6.28318530718;
-        mat2 rotXZ = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
+        float cA = cos(angle), sA = sin(angle);
+        mat2 rotXZ = mat2(cA, -sA, sA, cA);
         vec2 mirrorXZ = vec2(rnd2.x > 0.5 ? 1.0 : -1.0, rnd2.y > 0.5 ? 1.0 : -1.0);
         vec3 localP = p - vec3(cellCenterXZ.x, cellBaseY, cellCenterXZ.y);
         vec2 rXZ = (rotXZ * localP.xz) * mirrorXZ;
@@ -119,7 +127,7 @@ float evalHeroCloudOD(vec3 pBase, vec3 sunDir, int genus, float baseY, float cov
         if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) continue;
 
         float d = dot(texture(uCumulusHero3D, uvw), VAR_MASKS[varIdx]);
-        od += d * (uCloudDensityMult * (baseDens / 0.16) * cellKeep) * ds * 0.46;
+        od += d * ((uCloudDensityMult * (baseDens / 0.16) * cellKeep) / cSz) * ds * 0.46;
     }
     return od;
 }
@@ -137,7 +145,7 @@ float evalOvercastOD(vec3 pBase, vec3 sunDir, float yLow, bool isNimbo, float de
         vec3 p = pBase + sunDir * ((yLow + h * thick - pBase.y) / max(sunDir.y, 0.14));
         float frontMask = useFront ? evalOrganicRainFront(p.xz, uCamPos.xz) : 1.0;
         if (frontMask <= 0.01) continue;
-        vec2 uvXZ = (p.xz - uCloudWind.xz * 0.45) / tile;
+        vec2 uvXZ = (p.xz + uCloudSeed.xy - uCloudWind.xz * 0.45) / tile;
         vec4 s = texture(uOvercastHero3D, vec3(uvXZ.x, h, uvXZ.y));
         float blend = 0.5 + 0.5 * sin(uvXZ.x * 1.7 + uvXZ.y * 1.3);
         float d = isNimbo ? mix(s.b, s.a, blend) : mix(s.r, s.g, blend);
@@ -157,7 +165,8 @@ float evalSupercellOD(vec3 pBase, vec3 sunDir) {
         vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)
     );
     int vIdx = uSupercellVariant & 3;
-    vec3 sc = ANVIL_SCALES[vIdx];
+    float scSz = clamp(uCloudSizeMult > 0.01 ? uCloudSizeMult : 1.0, 0.6, 1.8);
+    vec3 sc = ANVIL_SCALES[vIdx] * scSz;
     vec3 bMin = vec3(uSupercellPos.x - sc.x * 0.5, uSupercellPos.y, uSupercellPos.z - sc.z * 0.5);
     vec3 bMax = vec3(uSupercellPos.x + sc.x * 0.5, uSupercellPos.y + sc.y, uSupercellPos.z + sc.z * 0.5);
 
@@ -174,7 +183,7 @@ float evalSupercellOD(vec3 pBase, vec3 sunDir) {
     if (tExit <= tEnter) return 0.0;
 
     float ds = (tExit - tEnter) * 0.25;
-    float dens = 0.030 * (uCloudDensityMult / 0.16) * uSupercellActive;
+    float dens = (0.030 / scSz) * (uCloudDensityMult / 0.16) * uSupercellActive;
     float od = 0.0;
     for (int i = 0; i < 4; ++i) {
         vec3 p = pBase + safeDir * (tEnter + (float(i) + 0.5) * ds);
@@ -189,14 +198,16 @@ float evalSupercellOD(vec3 pBase, vec3 sunDir) {
 float evalMid2DOD(vec3 pBase, vec3 sunDir, int genus, float midAlt, float op) {
     if (op <= 0.01 || (genus != 6 && genus != 7)) return 0.0;
     float dt = max(0.0, midAlt - pBase.y) / max(sunDir.y, 0.14);
-    vec2 xz = pBase.xz + sunDir.xz * dt;
+    vec2 xz = pBase.xz + sunDir.xz * dt + uCloudSeed.xy;
     vec2 w = uCloudWind.xz * 1.4;
     if (genus == 6) {
-        float r = texture(uMidClouds2D, (xz + w * 0.55) / 2400.0).r;
-        return r * op * 0.85;
+        vec2 uv = (xz - w * 0.55) / 3200.0;
+        float r = texture(uMidClouds2D, uv).r;
+        float skyLanes = smoothstep(0.28, 0.76, texture(uCloudWeatherMap, uv * 0.34 + vec2(0.13, 0.41)).a);
+        return r * skyLanes * op * 0.75;
     } else {
-        vec4 m = texture(uMidClouds2D, (xz + w * 0.45) / 4800.0);
-        return clamp(m.b * (0.82 + 0.36 * m.a), 0.0, 1.0) * op * 0.90;
+        vec4 m = texture(uMidClouds2D, (xz - w * 0.45) / 5200.0);
+        return clamp(m.b * (0.82 + 0.36 * m.a), 0.0, 1.0) * op * 0.85;
     }
 }
 

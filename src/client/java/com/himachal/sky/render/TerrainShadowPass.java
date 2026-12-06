@@ -325,6 +325,8 @@ public class TerrainShadowPass {
         lightingShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
         lightingShader.setUniform1f("uDuskFactor", uniforms.duskFactor);
         lightingShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
+        lightingShader.setUniform1f("uManualSpectrum", uniforms.manualSpectrum);
+        lightingShader.setUniform3f("uCloudSeed", uniforms.cloudSeedX, uniforms.cloudSeedZ, uniforms.cloudSeedHash);
         lightingShader.setUniform1f("uNightFactor", uniforms.nightFactor);
         lightingShader.setUniform1f("uMcVanillaNight", uniforms.mcVanillaNight);
         lightingShader.setUniform1f("uStormDarken", uniforms.stormDarken);

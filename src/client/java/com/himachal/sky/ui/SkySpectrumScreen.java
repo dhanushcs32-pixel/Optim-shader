@@ -262,7 +262,7 @@ public class SkySpectrumScreen extends Screen {
             : SkySpectrumController.GENUS_NAMES[controller.cloudGenus % SkySpectrumController.GENUS_NAMES.length];
         if (regime.length() > 26) regime = regime.substring(0, 26);
         context.drawTextWithShadow(this.textRenderer, Text.literal(regime), cardX + 8, cardY + 22, 0x7EC8FF);
-        context.drawTextWithShadow(this.textRenderer, Text.literal("Wind 112 deg"), cardX + cardW - 68, cardY + 22, 0x8BA6C6);
+        context.drawTextWithShadow(this.textRenderer, Text.literal(String.format("Wind %.0f deg", controller.windAngleDeg)), cardX + cardW - 68, cardY + 22, 0x8BA6C6);
 
         // 2D Expanding Funnel Spectrum Canvas (exact Himachal wedge silhouette)
         context.fill(funX - 1, funY - 1, funX + funW + 1, funY + funH + 1, 0xFF1F2B3D);

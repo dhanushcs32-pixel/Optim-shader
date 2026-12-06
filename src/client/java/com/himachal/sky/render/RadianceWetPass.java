@@ -231,6 +231,7 @@ public class RadianceWetPass {
                 cascadeShader.setUniform3f("uSkyHorizon", uniforms.skyHorizon.x, uniforms.skyHorizon.y, uniforms.skyHorizon.z);
                 cascadeShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
                 cascadeShader.setUniform1f("uDuskFactor", uniforms.duskFactor);
+            cascadeShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
                 cascadeShader.setUniform1f("uNightFactor", uniforms.nightFactor);
                 cascadeShader.setUniform1f("uStormDarken", uniforms.stormDarken);
 
@@ -310,6 +311,7 @@ public class RadianceWetPass {
             compositeShader.setUniform3f("uCamPos", camX, camY, camZ);
             compositeShader.setUniform1f("uTime", elapsedSec);
             compositeShader.setUniform3f("uCloudWind", elapsedSec * uniforms.cloudWindSpeed, 0.0f, elapsedSec * uniforms.cloudWindSpeed * 0.38f);
+            compositeShader.setUniform3f("uCloudSeed", uniforms.cloudSeedX, uniforms.cloudSeedZ, uniforms.cloudSeedHash);
             compositeShader.setUniform3f("uSunDir", uniforms.sunDir.x, uniforms.sunDir.y, uniforms.sunDir.z);
             compositeShader.setUniform3f("uSunColor", uniforms.sunColor.x, uniforms.sunColor.y, uniforms.sunColor.z);
             compositeShader.setUniform3f("uSkyZenith", uniforms.skyZenith.x, uniforms.skyZenith.y, uniforms.skyZenith.z);
@@ -320,6 +322,8 @@ public class RadianceWetPass {
             compositeShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
             compositeShader.setUniform1f("uDuskFactor", uniforms.duskFactor);
             compositeShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
+            compositeShader.setUniform1f("uManualSpectrum", uniforms.manualSpectrum);
+            compositeShader.setUniform1f("uMcVanillaNight", uniforms.mcVanillaNight);
             compositeShader.setUniform1f("uNightFactor", uniforms.nightFactor);
             compositeShader.setUniform1f("uStormDarken", uniforms.stormDarken);
             compositeShader.setUniform1f("uRainMorph", uniforms.rainMorph);

@@ -511,6 +511,11 @@ public class BeasWaterPass {
             waterShader.setUniform1i("uHighClouds2D", 5);
             waterShader.setUniform1i("uCloudShadowMap", 8);
             waterShader.setUniform1i("uWaterHeightmap", 9);
+            GL13.glActiveTexture(GL13.GL_TEXTURE8);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, terrainShadowPass.getHeightmapTex());
+            waterShader.setUniform1i("uWorldHeightmap", 8);
+            waterShader.setUniform2f("uHeightCenterXZ", terrainShadowPass.getHeightCenterX(), terrainShadowPass.getHeightCenterZ());
+            waterShader.setUniform1f("uHeightSpan", terrainShadowPass.getHeightSpan());
 
             waterShader.setUniformMatrix4f("uProj", projMat);
             float m32 = projMat.m32();
@@ -523,6 +528,7 @@ public class BeasWaterPass {
             waterShader.setUniform3f("uCamPos", camX, camY, camZ);
             waterShader.setUniform1f("uTime", elapsedSec);
             waterShader.setUniform3f("uCloudWind", elapsedSec * uniforms.cloudWindSpeed, 0.0f, elapsedSec * uniforms.cloudWindSpeed * 0.38f);
+            waterShader.setUniform3f("uCloudSeed", uniforms.cloudSeedX, uniforms.cloudSeedZ, uniforms.cloudSeedHash);
             waterShader.setUniform3f("uSunDir", uniforms.sunDir.x, uniforms.sunDir.y, uniforms.sunDir.z);
             waterShader.setUniform3f("uSunColor", uniforms.sunColor.x, uniforms.sunColor.y, uniforms.sunColor.z);
             waterShader.setUniform3f("uSkyZenith", uniforms.skyZenith.x, uniforms.skyZenith.y, uniforms.skyZenith.z);
@@ -534,6 +540,8 @@ public class BeasWaterPass {
             waterShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
             waterShader.setUniform1f("uDuskFactor", uniforms.duskFactor);
             waterShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
+            waterShader.setUniform1f("uManualSpectrum", uniforms.manualSpectrum);
+            waterShader.setUniform1f("uMcVanillaNight", uniforms.mcVanillaNight);
             waterShader.setUniform1f("uNightFactor", uniforms.nightFactor);
             waterShader.setUniform1f("uStormDarken", uniforms.stormDarken);
             waterShader.setUniform1f("uRainMorph", Math.max(uniforms.rainMorph, (world != null) ? world.getRainGradient(0.0f) : 0.0f));

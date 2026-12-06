@@ -226,9 +226,10 @@ public class SkyRenderer {
 
         if (ctx.world() != lastWorld) {
             lastWorld = ctx.world();
+            spectrum.randomizeCloudLayout();
             hasPrevCloud = false;
         }
-        if (spectrum.spectrumRevision != lastSpectrumRev || spectrum.playCycle) {
+        if (spectrum.spectrumRevision != lastSpectrumRev) {
             lastSpectrumRev = spectrum.spectrumRevision;
             hasPrevCloud = false;
         }
@@ -296,8 +297,7 @@ public class SkyRenderer {
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
 
         float resScale = spectrum.getCloudResScale();
-        boolean useOffscreen = (resScale < 0.99f)
-            && ensureCloudFbos((int) (prevViewport[2] * resScale), (int) (prevViewport[3] * resScale), prevDrawFbo, prevReadFbo);
+        boolean useOffscreen = ensureCloudFbos((int) (prevViewport[2] * resScale), (int) (prevViewport[3] * resScale), prevDrawFbo, prevReadFbo);
 
         int sceneDepthTex = MinecraftClient.getInstance().getFramebuffer().getDepthAttachment();
         if (sceneDepthTex != cachedDepthTexId) {
