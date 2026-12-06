@@ -1,0 +1,592 @@
+package com.himachal.sky.render;
+
+import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.block.enums.CameraSubmersionType;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.BufferRenderer;
+import net.minecraft.client.render.Camera;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.vehicle.BoatEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.fluid.FluidState;
+import net.minecraft.registry.tag.FluidTags;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.Heightmap;
+import net.minecraft.world.chunk.WorldChunk;
+import org.joml.Matrix4f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL12;
+import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL14;
+import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL21;
+import org.lwjgl.opengl.GL30;
+import org.lwjgl.system.MemoryUtil;
+
+import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
+
+/**
+ * Phase 2 Beas River Physical Optical Water Pass:
+ * 1. Captures opaqueColor + opaqueDepth at AFTER_ENTITIES (before translucent water draws)
+ * 2. Captures transDepth at AFTER_TRANSLUCENT (zero OpenGL depth feedback loop)
+ * 3. Uses client-synced Heightmap.Type.MOTION_BLOCKING for an exact 256x256 1-block water mask
+ * 4. Preserves Minecraft's GL_TEXTURE0..2 bindings so GlStateManager's shadow cache stays synced
+ */
+public class BeasWaterPass {
+    private static final int WM_RES = 256; // +/-128 blocks at exact 1-block resolution (36% faster rebuild)
+    private static final float WM_SPAN = (float) WM_RES;
+
+    private static final int MAX_LIVE_WAKES = 4;
+    private static final int MAX_TRAIL_WAKES = 12;
+
+    private SkyShaderProgram waterShader;
+
+    private int opaqueFbo = 0;
+    private int opaqueColorTex = 0;
+    private int opaqueDepthTex = 0;
+    private int transDepthFbo = 0;
+    private int transDepthTex = 0;
+    private int snapW = 0;
+    private int snapH = 0;
+    private int snapDepthFmt = 0;
+    private int cachedSrcDepthTex = -1;
+    private int cachedDepthFmt = GL14.GL_DEPTH_COMPONENT24;
+
+    private int waterMapTex = 0;
+    private FloatBuffer waterMapBuf = null;
+    private ClientWorld lastWmWorld = null;
+    private float wmCenterX = Float.NaN;
+    private float wmCenterZ = Float.NaN;
+    private long lastWmUpdateNanos = 0L;
+    private final BlockPos.Mutable mutablePos = new BlockPos.Mutable();
+
+    private final Matrix4f invProj = new Matrix4f();
+    private final Matrix4f invView = new Matrix4f();
+    private final int[] viewport = new int[4];
+    private final int[] savedTex2D = new int[3];
+
+    private final float[] liveWakePos = new float[MAX_LIVE_WAKES * 4];
+    private final float[] liveWakeDir = new float[MAX_LIVE_WAKES * 4];
+    private int liveWakeCount = 0;
+
+    private final float[] trailX = new float[MAX_TRAIL_WAKES];
+    private final float[] trailZ = new float[MAX_TRAIL_WAKES];
+    private final float[] trailAge = new float[MAX_TRAIL_WAKES];
+    private final float[] trailStrength = new float[MAX_TRAIL_WAKES];
+    private final float[] trailUniforms = new float[MAX_TRAIL_WAKES * 4];
+    private int trailCursor = 0;
+    private float trailEmitAccum = 0.0f;
+    private long lastWakeNanos = 0L;
+
+    private boolean opaqueCaptured = false;
+
+    public boolean isReadyToRender(SkySpectrumController spectrum, Camera camera) {
+        return opaqueCaptured
+            && spectrum.waterMode != 2
+            && camera.getSubmersionType() != CameraSubmersionType.LAVA && camera.getSubmersionType() != CameraSubmersionType.POWDER_SNOW;
+    }
+
+    private void saveMcTextureUnits() {
+        for (int u = 0; u < 3; u++) {
+            GL13.glActiveTexture(GL13.GL_TEXTURE0 + u);
+            savedTex2D[u] = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        }
+    }
+
+    private void restoreMcTextureUnits() {
+        for (int u = 2; u >= 0; u--) {
+            GL13.glActiveTexture(GL13.GL_TEXTURE0 + u);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, savedTex2D[u]);
+        }
+        RenderSystem.activeTexture(GL13.GL_TEXTURE0);
+    }
+
+    public void ensureInit() {
+        if (waterShader != null) return;
+        waterShader = new SkyShaderProgram(
+            "/assets/himachalsky/shaders/fullscreen_quad.vsh",
+            "/assets/himachalsky/shaders/beas_water.fsh"
+        );
+
+        int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        waterMapBuf = MemoryUtil.memAllocFloat(WM_RES * WM_RES * 2);
+        waterMapTex = GL11.glGenTextures();
+        GL13.glActiveTexture(GL13.GL_TEXTURE9);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, waterMapTex);
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL30.GL_RG16F, WM_RES, WM_RES, 0, GL30.GL_RG, GL11.GL_FLOAT, (ByteBuffer) null);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+        GL13.glActiveTexture(prevActive);
+    }
+
+    private int getDepthInternalFormat(int srcDepthTex) {
+        if (srcDepthTex <= 0) return GL14.GL_DEPTH_COMPONENT24;
+        if (srcDepthTex == cachedSrcDepthTex) {
+            return cachedDepthFmt;
+        }
+        int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        GL13.glActiveTexture(GL13.GL_TEXTURE9);
+        int prev9 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, srcDepthTex);
+        int fmt = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_INTERNAL_FORMAT);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev9);
+        GL13.glActiveTexture(prevActive);
+
+        cachedSrcDepthTex = srcDepthTex;
+        cachedDepthFmt = (fmt != 0) ? fmt : GL14.GL_DEPTH_COMPONENT24;
+        return cachedDepthFmt;
+    }
+
+    private static int createDepthTex(int w, int h, int internalFmt) {
+        int id = GL11.glGenTextures();
+        GL13.glActiveTexture(GL13.GL_TEXTURE9);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, id);
+        int format;
+        int type;
+        if (internalFmt == GL30.GL_DEPTH24_STENCIL8) {
+            format = GL30.GL_DEPTH_STENCIL;
+            type   = GL30.GL_UNSIGNED_INT_24_8;
+        } else if (internalFmt == GL30.GL_DEPTH32F_STENCIL8) {
+            format = GL30.GL_DEPTH_STENCIL;
+            type   = GL30.GL_FLOAT_32_UNSIGNED_INT_24_8_REV;
+        } else {
+            format = GL11.GL_DEPTH_COMPONENT;
+            type   = GL11.GL_FLOAT;
+        }
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, internalFmt, w, h, 0, format, type, (ByteBuffer) null);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL14.GL_TEXTURE_COMPARE_MODE, GL11.GL_NONE);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+        return id;
+    }
+
+    private boolean ensureSnapshots(int w, int h, int srcDepthTex, int prevDrawFbo, int prevReadFbo) {
+        w = Math.max(64, w);
+        h = Math.max(64, h);
+        int depthFmt = getDepthInternalFormat(srcDepthTex);
+        if (opaqueFbo != 0 && transDepthFbo != 0 && snapW == w && snapH == h && snapDepthFmt == depthFmt) {
+            return true;
+        }
+
+        int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        if (opaqueColorTex != 0) { GL11.glDeleteTextures(opaqueColorTex); opaqueColorTex = 0; }
+        if (opaqueDepthTex != 0) { GL11.glDeleteTextures(opaqueDepthTex); opaqueDepthTex = 0; }
+        if (opaqueFbo != 0)      { GL30.glDeleteFramebuffers(opaqueFbo); opaqueFbo = 0; }
+        if (transDepthTex != 0)  { GL11.glDeleteTextures(transDepthTex); transDepthTex = 0; }
+        if (transDepthFbo != 0)  { GL30.glDeleteFramebuffers(transDepthFbo); transDepthFbo = 0; }
+
+        boolean isDepthStencil = (depthFmt == GL30.GL_DEPTH24_STENCIL8 || depthFmt == GL30.GL_DEPTH32F_STENCIL8);
+        int depthAttach = isDepthStencil ? GL30.GL_DEPTH_STENCIL_ATTACHMENT : GL30.GL_DEPTH_ATTACHMENT;
+
+        opaqueColorTex = GL11.glGenTextures();
+        GL13.glActiveTexture(GL13.GL_TEXTURE9);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, opaqueColorTex);
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+
+        opaqueDepthTex = createDepthTex(w, h, depthFmt);
+        opaqueFbo = GL30.glGenFramebuffers();
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, opaqueFbo);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, opaqueColorTex, 0);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, depthAttach, GL11.GL_TEXTURE_2D, opaqueDepthTex, 0);
+        int st1 = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+
+        transDepthTex = createDepthTex(w, h, depthFmt);
+        transDepthFbo = GL30.glGenFramebuffers();
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, transDepthFbo);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, depthAttach, GL11.GL_TEXTURE_2D, transDepthTex, 0);
+        GL11.glDrawBuffer(GL11.GL_NONE);
+        GL11.glReadBuffer(GL11.GL_NONE);
+        int st2 = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
+        GL13.glActiveTexture(prevActive);
+
+        if (st1 != GL30.GL_FRAMEBUFFER_COMPLETE || st2 != GL30.GL_FRAMEBUFFER_COMPLETE) {
+            return false;
+        }
+        snapW = w;
+        snapH = h;
+        snapDepthFmt = depthFmt;
+        return true;
+    }
+
+    private void updateWaterMapIfNeeded(ClientWorld world, float camX, float camZ) {
+        if (world == null) return;
+        long now = System.nanoTime();
+        float snapX = (float) Math.floor(camX);
+        float snapZ = (float) Math.floor(camZ);
+        boolean worldChanged = (world != lastWmWorld);
+        if (!worldChanged && !Float.isNaN(wmCenterX)) {
+            float dx = snapX - wmCenterX;
+            float dz = snapZ - wmCenterZ;
+            boolean timedOut = (now - lastWmUpdateNanos) > 2_000_000_000L;
+            if (!timedOut && (dx * dx + dz * dz < 144.0f)) return;
+        }
+
+        lastWmWorld = world;
+        wmCenterX = snapX;
+        wmCenterZ = snapZ;
+        lastWmUpdateNanos = now;
+
+        waterMapBuf.clear();
+        int half = WM_RES / 2;
+        int startX = (int) snapX - half;
+        int startZ = (int) snapZ - half;
+        int seaLevel = world.getSeaLevel();
+        int bottomY = world.getBottomY();
+
+        int cachedCx = Integer.MIN_VALUE;
+        int cachedCz = Integer.MIN_VALUE;
+        WorldChunk cachedChunk = null;
+
+        for (int iz = 0; iz < WM_RES; iz++) {
+            int wz = startZ + iz;
+            int cz = wz >> 4;
+            int lz = wz & 15;
+            for (int ix = 0; ix < WM_RES; ix++) {
+                int wx = startX + ix;
+                int cx = wx >> 4;
+                if (cx != cachedCx || cz != cachedCz) {
+                    cachedCx = cx;
+                    cachedCz = cz;
+                    cachedChunk = world.isChunkLoaded(cx, cz) ? world.getChunk(cx, cz) : null;
+                }
+
+                float topY = -1000.0f;
+                float botY = -1000.0f;
+                if (cachedChunk != null) {
+                    int lx = wx & 15;
+                    // MOTION_BLOCKING is synced to client chunks (unlike MOTION_BLOCKING_NO_LEAVES / OCEAN_FLOOR!)
+                    int mb = cachedChunk.sampleHeightmap(Heightmap.Type.MOTION_BLOCKING, lx, lz);
+                    if (mb >= bottomY) {
+                        mutablePos.set(wx, mb, wz);
+                        FluidState fs = cachedChunk.getFluidState(mutablePos);
+                        if (fs.isIn(FluidTags.WATER)) {
+                            topY = (float) mb + fs.getHeight();
+                            botY = (float) bottomY;
+                        } else {
+                            mutablePos.set(wx, mb - 1, wz);
+                            FluidState fsBelow = cachedChunk.getFluidState(mutablePos);
+                            if (fsBelow.isIn(FluidTags.WATER)) {
+                                topY = (float) (mb - 1) + fsBelow.getHeight();
+                                botY = (float) bottomY;
+                            } else if (mb >= seaLevel) {
+                                mutablePos.set(wx, seaLevel - 1, wz);
+                                FluidState fsSea = cachedChunk.getFluidState(mutablePos);
+                                if (fsSea.isIn(FluidTags.WATER)) {
+                                    topY = (float) (seaLevel - 1) + fsSea.getHeight();
+                                    botY = (float) bottomY;
+                                }
+                            }
+                        }
+                    }
+                }
+                waterMapBuf.put(topY);
+                waterMapBuf.put(botY);
+            }
+        }
+        waterMapBuf.flip();
+
+        GL13.glActiveTexture(GL13.GL_TEXTURE9);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, waterMapTex);
+        int pRow = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
+        int pSkipR = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
+        int pSkipP = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
+        int pAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
+        int pPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
+        if (pPbo != 0) GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
+        try {
+            GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, WM_RES, WM_RES, GL30.GL_RG, GL11.GL_FLOAT, waterMapBuf);
+        } finally {
+            GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, pRow);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, pSkipR);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, pSkipP);
+            GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, pAlign);
+            if (pPbo != 0) GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, pPbo);
+        }
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+    }
+
+    private void updateKelvinWakes(ClientWorld world, float camX, float camZ) {
+        long now = System.nanoTime();
+        float dt = (lastWakeNanos == 0L) ? 0.016f : Math.min((now - lastWakeNanos) * 1e-9f, 0.12f);
+        lastWakeNanos = now;
+
+        for (int i = 0; i < MAX_TRAIL_WAKES; i++) {
+            if (trailStrength[i] > 0.0f) {
+                trailAge[i] += dt;
+                if (trailAge[i] > 4.5f) {
+                    trailStrength[i] = 0.0f;
+                }
+            }
+        }
+
+        liveWakeCount = 0;
+        if (world == null) return;
+
+        trailEmitAccum += dt;
+        boolean emitTrail = trailEmitAccum >= 0.16f;
+        if (emitTrail) trailEmitAccum = 0.0f;
+
+                for (Entity e : world.getEntities()) {
+            boolean isBoat = (e instanceof BoatEntity);
+            boolean isPlayer = (e instanceof PlayerEntity);
+            if (!isBoat && !e.isTouchingWater()) continue;
+            // Ignore underwater fish/squid/mobs; only entities actively breaking the water surface cast wakes
+            if (!isBoat && !isPlayer && (e.isSubmergedInWater() || e.getHeight() < 0.85f)) continue;
+
+            Vec3d pos = e.getPos();
+            double dx = pos.x - camX;
+            double dz = pos.z - camZ;
+            if (dx * dx + dz * dz > 48.0 * 48.0) continue;
+
+            if (!isBoat) {
+                // Verify air sits within 1.1 blocks above entity feet (rejects deep diving swimmers & fish)
+                mutablePos.set((int) Math.floor(pos.x), (int) Math.floor(pos.y + 1.15), (int) Math.floor(pos.z));
+                if (!world.getFluidState(mutablePos).isEmpty()) continue;
+            }
+
+            Vec3d vel = e.getVelocity();
+            float speed = (float) Math.hypot(vel.x, vel.z);
+            if (speed < 0.035f) continue;
+
+            float dirX = (float) (vel.x / speed);
+            float dirZ = (float) (vel.z / speed);
+            float width = Math.max(e.getWidth(), isBoat ? 1.35f : 0.65f);
+
+            if (liveWakeCount < MAX_LIVE_WAKES) {
+                int o = liveWakeCount * 4;
+                liveWakePos[o]     = (float) pos.x;
+                liveWakePos[o + 1] = (float) pos.z;
+                liveWakePos[o + 2] = speed * 3.2f;
+                liveWakePos[o + 3] = width;
+                liveWakeDir[o]     = dirX;
+                liveWakeDir[o + 1] = dirZ;
+                liveWakeDir[o + 2] = 1.0f;
+                liveWakeDir[o + 3] = 0.0f;
+                liveWakeCount++;
+            }
+
+            if (emitTrail) {
+                trailX[trailCursor] = (float) pos.x;
+                trailZ[trailCursor] = (float) pos.z;
+                trailAge[trailCursor] = 0.0f;
+                trailStrength[trailCursor] = Math.min(1.0f, speed * 4.5f);
+                trailCursor = (trailCursor + 1) % MAX_TRAIL_WAKES;
+            }
+        }
+    }
+
+    public void captureOpaqueSnapshot(SkySpectrumController spectrum, Camera camera) {
+        opaqueCaptured = false;
+        if (spectrum.waterMode == 2 && spectrum.giMode == 0 && spectrum.wetMode == 2) return;
+        if (camera.getSubmersionType() == CameraSubmersionType.LAVA || camera.getSubmersionType() == CameraSubmersionType.POWDER_SNOW) return;
+
+        int srcDepth = MinecraftClient.getInstance().getFramebuffer().getDepthAttachment();
+        if (srcDepth <= 0) return;
+
+        ensureInit();
+        int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
+        if (viewport[2] <= 0 || viewport[3] <= 0) return;
+
+        if (!ensureSnapshots(viewport[2], viewport[3], srcDepth, prevDrawFbo, prevReadFbo)) return;
+
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevDrawFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, opaqueFbo);
+        GL30.glBlitFramebuffer(
+            viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3],
+            0, 0, snapW, snapH,
+            GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT,
+            GL11.GL_NEAREST
+        );
+
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
+        opaqueCaptured = true;
+    }
+
+    public void renderWaterPass(
+        ClientWorld world,
+        Camera camera,
+        CloudUniforms uniforms,
+        SkySpectrumController spectrum,
+        TerrainShadowPass terrainShadowPass,
+        CloudTextures cloudTextures,
+        CloudMap2D midCloudsMap,
+        CloudMap2D highCloudsMap,
+        Matrix4f projMat,
+        Matrix4f viewMat,
+        float elapsedSec
+    ) {
+        if (!isReadyToRender(spectrum, camera)) return;
+
+        int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
+        if (viewport[2] != snapW || viewport[3] != snapH) return;
+
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevDrawFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, transDepthFbo);
+        GL30.glBlitFramebuffer(
+            viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3],
+            0, 0, snapW, snapH,
+            GL11.GL_DEPTH_BUFFER_BIT,
+            GL11.GL_NEAREST
+        );
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
+
+        Vec3d cam = camera.getPos();
+        float camX = (float) cam.x;
+        float camY = (float) cam.y;
+        float camZ = (float) cam.z;
+
+        saveMcTextureUnits();
+        try {
+            updateWaterMapIfNeeded(world, camX, camZ);
+            updateKelvinWakes(world, camX, camZ);
+
+            int activeTrailCount = 0;
+            for (int i = 0; i < MAX_TRAIL_WAKES; i++) {
+                if (trailStrength[i] > 0.005f) {
+                    int o = activeTrailCount * 4;
+                    trailUniforms[o]     = trailX[i];
+                    trailUniforms[o + 1] = trailZ[i];
+                    trailUniforms[o + 2] = trailAge[i];
+                    trailUniforms[o + 3] = trailStrength[i];
+                    activeTrailCount++;
+                }
+            }
+
+            invProj.set(projMat).invert();
+            invView.set(viewMat).invert();
+
+            RenderSystem.disableDepthTest();
+            RenderSystem.depthMask(false);
+            RenderSystem.disableCull();
+            RenderSystem.disableBlend();
+
+            cloudTextures.bindWeather(0);
+            GL13.glActiveTexture(GL13.GL_TEXTURE1);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, opaqueColorTex);
+            GL13.glActiveTexture(GL13.GL_TEXTURE2);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, opaqueDepthTex);
+            GL13.glActiveTexture(GL13.GL_TEXTURE3);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, transDepthTex);
+            midCloudsMap.bind(4);
+            highCloudsMap.bind(5);
+            GL13.glActiveTexture(GL13.GL_TEXTURE8);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, terrainShadowPass.getCloudShadowTex());
+            GL13.glActiveTexture(GL13.GL_TEXTURE9);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, waterMapTex);
+
+            waterShader.bind();
+            waterShader.setUniform1i("uCloudWeatherMap", 0);
+            waterShader.setUniform1i("uOpaqueColorTex", 1);
+            waterShader.setUniform1i("uOpaqueDepthTex", 2);
+            waterShader.setUniform1i("uTransDepthTex", 3);
+            waterShader.setUniform1i("uMidClouds2D", 4);
+            waterShader.setUniform1i("uHighClouds2D", 5);
+            waterShader.setUniform1i("uCloudShadowMap", 8);
+            waterShader.setUniform1i("uWaterHeightmap", 9);
+
+            waterShader.setUniformMatrix4f("uProj", projMat);
+            float m32 = projMat.m32();
+            float invM32 = (Math.abs(m32) > 1e-6f) ? (1.0f / m32) : -1.0f;
+            waterShader.setUniform2f("uDepthLin", 2.0f * invM32, (projMat.m22() - 1.0f) * invM32);
+            waterShader.setUniformMatrix4f("uInvProj", invProj);
+            waterShader.setUniformMatrix4f("uViewMat", viewMat);
+            waterShader.setUniformMatrix4f("uInvViewMat", invView);
+
+            waterShader.setUniform3f("uCamPos", camX, camY, camZ);
+            waterShader.setUniform1f("uTime", elapsedSec);
+            waterShader.setUniform3f("uCloudWind", elapsedSec * uniforms.cloudWindSpeed, 0.0f, elapsedSec * uniforms.cloudWindSpeed * 0.38f);
+            waterShader.setUniform3f("uSunDir", uniforms.sunDir.x, uniforms.sunDir.y, uniforms.sunDir.z);
+            waterShader.setUniform3f("uSunColor", uniforms.sunColor.x, uniforms.sunColor.y, uniforms.sunColor.z);
+            waterShader.setUniform3f("uSkyZenith", uniforms.skyZenith.x, uniforms.skyZenith.y, uniforms.skyZenith.z);
+            waterShader.setUniform3f("uSkyMid", uniforms.skyMid.x, uniforms.skyMid.y, uniforms.skyMid.z);
+            waterShader.setUniform3f("uSkyHorizon", uniforms.skyHorizon.x, uniforms.skyHorizon.y, uniforms.skyHorizon.z);
+            waterShader.setUniform3f("uSkyHorizonWarm", uniforms.skyHorizonWarm.x, uniforms.skyHorizonWarm.y, uniforms.skyHorizonWarm.z);
+            waterShader.setUniform3f("uHorizonFogCol", spectrum.activeFogColor.x, spectrum.activeFogColor.y, spectrum.activeFogColor.z);
+
+            waterShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
+            waterShader.setUniform1f("uDuskFactor", uniforms.duskFactor);
+            waterShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
+            waterShader.setUniform1f("uNightFactor", uniforms.nightFactor);
+            waterShader.setUniform1f("uStormDarken", uniforms.stormDarken);
+            waterShader.setUniform1f("uRainMorph", Math.max(uniforms.rainMorph, (world != null) ? world.getRainGradient(0.0f) : 0.0f));
+            waterShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
+            waterShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 64.0f));
+            waterShader.setUniform1i("uWaterMode", spectrum.waterMode);
+            waterShader.setUniform1i("uCameraUnderwater", camera.getSubmersionType() == CameraSubmersionType.WATER ? 1 : 0);
+
+            waterShader.setUniform2f("uShadowCenterXZ", terrainShadowPass.getShadowCenterX(), terrainShadowPass.getShadowCenterZ());
+            waterShader.setUniform1f("uShadowSpan", terrainShadowPass.getShadowSpan());
+            waterShader.setUniform1f("uShadowRefY", terrainShadowPass.getShadowRefY());
+            waterShader.setUniform2f("uWaterMapCenterXZ", Float.isNaN(wmCenterX) ? camX : wmCenterX, Float.isNaN(wmCenterZ) ? camZ : wmCenterZ);
+            waterShader.setUniform1f("uWaterMapSpan", WM_SPAN);
+            waterShader.setUniform1f("uSeaLevel", world != null ? (float) world.getSeaLevel() : 63.0f);
+
+            waterShader.setUniform1i("uLiveWakeCount", liveWakeCount);
+            if (liveWakeCount > 0) {
+                waterShader.setUniform4fv("uLiveWakePos", liveWakePos);
+                waterShader.setUniform4fv("uLiveWakeDir", liveWakeDir);
+            }
+            waterShader.setUniform1i("uTrailWakeCount", activeTrailCount);
+            if (activeTrailCount > 0) {
+                waterShader.setUniform4fv("uTrailWakes", trailUniforms);
+            }
+
+            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+            waterShader.unbind();
+        } finally {
+            GL13.glActiveTexture(GL13.GL_TEXTURE9);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+            GL13.glActiveTexture(GL13.GL_TEXTURE8);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+            GL13.glActiveTexture(GL13.GL_TEXTURE5);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+            GL13.glActiveTexture(GL13.GL_TEXTURE4);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+            GL13.glActiveTexture(GL13.GL_TEXTURE3);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+            restoreMcTextureUnits();
+
+            RenderSystem.enableDepthTest();
+            RenderSystem.depthMask(true);
+            RenderSystem.depthFunc(GL11.GL_LEQUAL);
+            RenderSystem.enableCull();
+            BufferRenderer.resetCurrentVertexBuffer();
+            GlStateManager._glUseProgram(0);
+        }
+    }
+
+    public boolean hasOpaqueSnapshot() { return opaqueCaptured && opaqueColorTex != 0 && opaqueDepthTex != 0; }
+    public int getOpaqueColorTex()     { return opaqueColorTex; }
+    public int getOpaqueDepthTex()     { return opaqueDepthTex; }
+    public int getTransDepthTex()      { return transDepthTex; }
+    public int getSnapW()              { return snapW; }
+    public int getSnapH()              { return snapH; }
+}
