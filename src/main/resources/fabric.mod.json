@@ -1,18 +1,18 @@
 {
   "schemaVersion": 1,
-  "id": "himachalsky",
+  "id": "optimshader",
   "version": "0.1.0",
-  "name": "Himachal Sky & Volumetric Clouds",
+  "name": "Optim Shader & Volumetric Clouds",
   "description": "Real-time atmospheric sky spectrum and 3D volumetric clouds.",
   "environment": "client",
   "entrypoints": {
     "client": [
-      "com.himachal.sky.HimachalSkyClient"
+      "com.optim.shader.OptimShaderClient"
     ]
   },
   "mixins": [
     {
-      "config": "himachalsky.client.mixins.json",
+      "config": "optimshader.client.mixins.json",
       "environment": "client"
     }
   ],

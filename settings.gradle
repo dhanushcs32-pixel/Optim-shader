@@ -8,4 +8,4 @@ pluginManagement {
         gradlePluginPortal()
     }
 }
-rootProject.name = 'himachal-sky'
+rootProject.name = 'optim-shader'
