@@ -1,10 +1,22 @@
-# Gradle & Fabric Loom
+# ==============================================================================
+# Build Systems, Compiled Artifacts & Dependency Caches
+# ==============================================================================
 .gradle/
+.loom/
 build/
+bin/
 out/
+target/
+*.class
+*.jar
+*.war
+*.ear
+*.nar
 !gradle/wrapper/gradle-wrapper.jar
 
-# Minecraft run directory & runtime artifacts
+# ==============================================================================
+# Minecraft Client / Server Runtime & Instance Data
+# ==============================================================================
 run/
 crash-reports/
 logs/
@@ -12,11 +24,29 @@ saves/
 screenshots/
 resourcepacks/
 shaderpacks/
+mods/
+config/
+world/
 options.txt
+optionsof.txt
+servers.dat
+servers.dat_old
 usercache.json
 usernamecache.json
 
-# IDE & Editors
+# ==============================================================================
+# JVM Native Crash Reports & Profiling Dumps
+# ==============================================================================
+hs_err_pid*.log
+replay_pid*.log
+*.hprof
+*.jfr
+*.dmp
+*.mdmp
+
+# ==============================================================================
+# IDEs, Editors & Scratch Files
+# ==============================================================================
 .idea/
 *.iml
 *.ipr
@@ -25,22 +55,51 @@ usernamecache.json
 .settings/
 .classpath
 .project
+.factorypath
+.eclipse/
+.fleet/
 *.swp
 *.swo
 *~
-
-# OS & Temp
-.DS_Store
-Thumbs.db
-desktop.ini
-*.log
-*.tmp
 *.bak
+*.orig
+*.rej
+*.tmp
+*.temp
+*.log
 
-# Cloud Lab
+# ==============================================================================
+# OS Metadata
+# ==============================================================================
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# ==============================================================================
+# Dev Lab, Reference Captures, Shader Bundles & Archives
+# ==============================================================================
 cloud-lab/
 cloud-lab.zip
+shader_refs_sheets/
+shader_refs_unpacked/
+*_bundle.txt
+*.zip
+*.7z
+*.rar
+*.tar.gz
+*.tgz
 
-# Baked Cloud Models & Textures
-src/main/resources/assets/himachalsky/volumes/
-src/main/resources/assets/himachalsky/textures/clouds/
+# ==============================================================================
+# Baked Volumetric Models & Large Skybox / Cloud Binary Assets
+# (Tracks small End sky manifest JSON only; excludes multi-MB RAW/BIN/CSV/PNG packs)
+# ==============================================================================
+src/main/resources/assets/*/volumes/
+src/main/resources/assets/*/textures/clouds/
+src/main/resources/assets/*/textures/end/*
+!src/main/resources/assets/optimshader/textures/end/end_sky_manifest.json
+src/main/resources/assets/**/*.bin
+src/main/resources/assets/**/*.raw
+*.vdb
