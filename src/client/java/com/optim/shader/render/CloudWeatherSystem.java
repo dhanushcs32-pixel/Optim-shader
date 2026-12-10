@@ -1,0 +1,413 @@
+package com.optim.shader.render;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.server.integrated.IntegratedServer;
+import net.minecraft.text.Text;
+import net.minecraft.world.level.ServerWorldProperties;
+
+/**
+ * Meteorological multi-layer cloud controller with:
+ * - Clean 0..11 genus mapping (no dead Lenticular slot)
+ * - World-change state reset & accurate singleplayer 4-minute rain countdown
+ * - Option A monumental solitary supercell placement (~2.6 km ahead, 34 deg tall)
+ */
+public class CloudWeatherSystem {
+
+    public static final class Regime {
+        public final String name;
+        public final float weight;
+        public final int lowGenus;      // -1 none, 0 Cu, 1 Congestus, 3 Sc, 4 St
+        public final float lowAlt;
+        public final float lowCov;
+        public final int midGenus;      // -1 none, 6 Ac, 7 As
+        public final float midAlt;
+        public final float midOp;
+        public final int highGenus;     // -1 none, 8 Cc, 9 Cs (22 halo), 10 Ci
+        public final float highAlt;
+        public final float highOp;
+        public final float stormDarken;
+        public final boolean solitarySupercell;
+
+        public Regime(String name, float weight,
+                      int lowGenus, float lowAlt, float lowCov,
+                      int midGenus, float midAlt, float midOp,
+                      int highGenus, float highAlt, float highOp,
+                      float stormDarken, boolean solitarySupercell) {
+            this.name = name;
+            this.weight = weight;
+            this.lowGenus = lowGenus;
+            this.lowAlt = lowAlt;
+            this.lowCov = lowCov;
+            this.midGenus = midGenus;
+            this.midAlt = midAlt;
+            this.midOp = midOp;
+            this.highGenus = highGenus;
+            this.highAlt = highAlt;
+            this.highOp = highOp;
+            this.stormDarken = stormDarken;
+            this.solitarySupercell = solitarySupercell;
+        }
+    }
+
+    private static final Regime[] CLEAR_REGIMES = new Regime[] {
+        new Regime("Fair Cumulus + Cirrus",       0.25f,  0, 210f, 0.44f,  6, 720f, 0.18f, 10, 1450f, 0.36f, 0.00f, false),
+        new Regime("Solitary Supercell Anvil",    0.09f,  0, 205f, 0.24f,  6, 760f, 0.24f, 10, 1480f, 0.45f, 0.14f, true),
+        new Regime("Broken Stratocumulus",        0.21f,  3, 185f, 0.64f,  6, 680f, 0.38f, 10, 1420f, 0.22f, 0.08f, false),
+        new Regime("Convective Congestus Towers", 0.11f,  1, 205f, 0.44f,  6, 740f, 0.32f, 10, 1450f, 0.40f, 0.08f, false),
+        new Regime("Mackerel & Altocumulus",      0.10f,  0, 225f, 0.22f,  6, 700f, 0.56f,  8, 1320f, 0.68f, 0.02f, false),
+        new Regime("Warm Front (22 Halo)",        0.10f, -1, 195f, 0.00f,  7, 640f, 0.48f,  9, 1220f, 0.72f, 0.12f, false),
+        new Regime("Misty Stratus Overcast",      0.07f,  4, 170f, 0.88f,  7, 620f, 0.38f, -1, 1260f, 0.00f, 0.20f, false),
+        new Regime("Clear / High Cirrus",         0.07f, -1, 210f, 0.00f, -1, 720f, 0.00f, 10, 1450f, 0.32f, 0.00f, false)
+    };
+
+    private static final float LOOKAHEAD_TICKS = 4800.0f; // 4 minutes before rain
+    private static final float FRONT_START_M   = -9800.0f;
+    private static final float FRONT_OVERHEAD  =   800.0f;
+    private static final float FRONT_FULL_M    =  8800.0f;
+    private float windDirX = 0.93473f;
+    private float windDirZ = 0.35536f;
+
+    public String activeRegimeName = CLEAR_REGIMES[0].name;
+    public int lowGenus = 0;
+    public float lowAlt = 210f;
+    public float lowCov = 0.44f;
+    public int midGenus = 6;
+    public float midAlt = 720f;
+    public float midOp = 0.18f;
+    public int highGenus = 10;
+    public float highAlt = 1450f;
+    public float highOp = 0.36f;
+    public float stormDarken = 0.0f;
+
+    public float frontLead = -14000.0f;
+    public float frontStrength = 0.0f;
+    public float frontThunder = 0.0f;
+    public float rainMorph = 0.0f;
+    public float terrainWetness = 0.0f;
+
+    public float supercellActive = 0.0f;
+    public float supercellX = 0.0f;
+    public float supercellY = 175.0f;
+    public float supercellZ = 0.0f;
+    public int supercellVariant = 0;
+
+    private ClientWorld lastWorld = null;
+    private long lastNanos = 0L;
+    private int lastRerollCount = 0;
+    private int currentRegimeIdx = 0;
+    private boolean initializedRegime = false;
+    private boolean prevTestFront = false;
+    private float testFrontElapsed = 0.0f;
+    private boolean supercellPlaced = false;
+    private int lastManualGenus = SkySpectrumController.GENUS_AUTO;
+
+    private void resetForNewWorld() {
+        initializedRegime = false;
+        supercellPlaced = false;
+        supercellActive = 0.0f;
+        frontLead = -14000.0f;
+        frontStrength = 0.0f;
+        frontThunder = 0.0f;
+        rainMorph = 0.0f;
+        stormDarken = 0.0f;
+        terrainWetness = 0.0f;
+        prevTestFront = false;
+        testFrontElapsed = 0.0f;
+    }
+
+    public void update(ClientWorld world, float tickDelta, SkySpectrumController spectrum, float camX, float camZ, float camYaw) {
+        if (world != lastWorld) {
+            lastWorld = world;
+            resetForNewWorld();
+            spectrum.testStormFront = false;
+        }
+
+        long now = System.nanoTime();
+        float dt = (lastNanos == 0L) ? 0.016f : Math.min((now - lastNanos) * 1e-9f, 0.25f);
+        lastNanos = now;
+        double wRad = Math.toRadians(spectrum.windAngleDeg);
+        windDirX = (float) Math.cos(wRad);
+        windDirZ = (float) Math.sin(wRad);
+
+        // Manual single-genus inspection mode (0..10)
+        if (spectrum.cloudGenus != SkySpectrumController.GENUS_AUTO) {
+            int g = spectrum.cloudGenus;
+            activeRegimeName = SkySpectrumController.GENUS_NAMES[Math.max(0, Math.min(g, SkySpectrumController.GENUS_NAMES.length - 1))];
+            spectrum.activeRegimeName = activeRegimeName;
+            frontLead = -14000.0f;
+            frontStrength = 0.0f;
+            frontThunder = 0.0f;
+            float manualRain = (world != null) ? Math.max(world.getRainGradient(tickDelta), world.getThunderGradient(tickDelta)) : 0.0f;
+            rainMorph = manualRain;
+
+            if (g == 2) {
+                if (lastManualGenus != 2 || !supercellPlaced) {
+                    placeSupercellAhead(camX, camZ, camYaw, 2600.0f);
+                }
+                driftSupercell(dt, spectrum.cloudWindSpeed, camX, camZ, camYaw);
+                supercellActive = 1.0f;
+                lowGenus = 0;
+                lowAlt = 200f;
+                lowCov = Math.min(0.24f, spectrum.cloudCoverage * 0.42f);
+                midGenus = -1;
+                midOp = 0.0f;
+                highGenus = 10;
+                highAlt = 1480f;
+                highOp = 0.32f;
+                stormDarken = Math.max(0.16f, manualRain * 0.85f);
+            } else {
+                supercellActive = 0.0f;
+                supercellPlaced = false;
+                lowGenus = (g <= 5) ? g : -1;
+                lowAlt = spectrum.cloudAltLow;
+                lowCov = spectrum.cloudCoverage;
+                midGenus = (g == 6 || g == 7) ? g : -1;
+                midAlt = (g == 6) ? 700f : 640f;
+                midOp = (midGenus >= 0) ? 1.0f : 0.0f;
+                highGenus = (g >= 8 && g <= 10) ? g : -1;
+                highAlt = (g == 8) ? 1320f : (g == 9 ? 1220f : 1450f);
+                highOp = (highGenus >= 0) ? 1.0f : 0.0f;
+                stormDarken = Math.max((g == 5) ? 0.76f : 0.0f, manualRain * 0.85f);
+            }
+                    // Smooth physical ground wetness (wets over ~22s in rain, dries slowly over ~55s after storm)
+        float targetWet;
+        if (spectrum.wetMode == 1) {
+            targetWet = 1.0f;
+        } else if (spectrum.wetMode == 2) {
+            targetWet = 0.0f;
+        } else {
+            float liveRain = (world != null) ? world.getRainGradient(tickDelta) : 0.0f;
+            targetWet = Math.max(liveRain, Math.max(rainMorph, spectrum.testStormFront ? 0.85f : 0.0f));
+        }
+        float wetRate = (targetWet > terrainWetness) ? 0.085f : 0.032f;
+        if (spectrum.wetMode != 0) wetRate = 1.2f;
+        terrainWetness += (targetWet - terrainWetness) * (1.0f - (float) Math.exp(-dt * wetRate));
+            lastManualGenus = g;
+            return;
+        }
+        lastManualGenus = SkySpectrumController.GENUS_AUTO;
+
+        boolean rerolled = (spectrum.autoRerollCount != lastRerollCount);
+        if (rerolled) {
+            lastRerollCount = spectrum.autoRerollCount;
+            currentRegimeIdx = (currentRegimeIdx + 1) % CLEAR_REGIMES.length;
+            initializedRegime = true;
+            supercellPlaced = false;
+        } else if (!initializedRegime) {
+            long slot = (world != null) ? Math.floorDiv(world.getTime(), 12000L) : 0L;
+            currentRegimeIdx = pickWeightedIndex(slot);
+            initializedRegime = true;
+        }
+
+        Regime base = CLEAR_REGIMES[currentRegimeIdx];
+
+        float rain = (world != null) ? world.getRainGradient(tickDelta) : 0.0f;
+        float thunder = (world != null) ? world.getThunderGradient(tickDelta) : 0.0f;
+        int[] spCountdown = getSingleplayerWeatherCountdown();
+        int ticksUntilRain = spCountdown[0];
+        boolean willThunder = (spCountdown[1] == 1);
+
+        if (spectrum.testStormFront && !prevTestFront) {
+            testFrontElapsed = 0.0f;
+            frontLead = FRONT_START_M;
+            frontStrength = 1.0f;
+            rainMorph = 0.0f;
+            placeSupercellUpwind(camX, camZ, 3400.0f);
+            sendActionBar("Approaching Storm Front (45s preview)");
+        }
+        prevTestFront = spectrum.testStormFront;
+
+        String displayStatus = base.name;
+        float targetDarken = base.stormDarken;
+        float targetSupercell = base.solitarySupercell ? 1.0f : 0.0f;
+
+        if (spectrum.testStormFront) {
+            testFrontElapsed += dt;
+            float frac = Math.min(testFrontElapsed / 45.0f, 1.0f);
+            frontLead = FRONT_START_M + (FRONT_FULL_M - FRONT_START_M) * frac;
+            frontStrength = smoothstep(0.0f, 0.08f, frac);
+            rainMorph = smoothstep(0.35f, 0.85f, frac) * 0.65f;
+            frontThunder = 0.35f;
+            targetSupercell = 1.0f;
+            displayStatus = (frontLead < 0.0f)
+                ? String.format("Storm Front Approaching (%.1f km)", Math.abs(frontLead) / 1000.0f)
+                : "Rain Deck Overhead (Preview)";
+            if (testFrontElapsed >= 50.0f) {
+                spectrum.testStormFront = false;
+                prevTestFront = false;
+            }
+        } else if (rain > 0.02f || thunder > 0.02f) {
+            if (frontStrength < 0.05f && frontLead < FRONT_START_M) {
+                frontLead = -2600.0f;
+            }
+            frontStrength = Math.min(1.0f, frontStrength + dt * 0.14f);
+            float targetLead = FRONT_OVERHEAD + (FRONT_FULL_M - FRONT_OVERHEAD) * smoothstep(0.0f, 1.0f, Math.max(rain, thunder));
+            if (frontLead < targetLead) {
+                frontLead = Math.min(targetLead, frontLead + dt * 260.0f);
+            }
+            float targetMorph = smoothstep(0.02f, 0.95f, Math.max(rain, thunder));
+            rainMorph += (targetMorph - rainMorph) * (1.0f - (float) Math.exp(-dt * 0.16));
+
+            float targetTh = (thunder > 0.15f) ? smoothstep(0.15f, 0.85f, thunder) : 0.0f;
+            frontThunder += (targetTh - frontThunder) * (1.0f - (float) Math.exp(-dt * 0.25));
+            if (thunder > 0.20f) {
+                targetSupercell = 1.0f;
+                if (!supercellPlaced) placeSupercellUpwind(camX, camZ, 3000.0f);
+            }
+            displayStatus = (thunder > 0.25f) ? "Supercell Thunderstorm" : "Nimbostratus Rain Deck";
+        } else if (ticksUntilRain > 0 && ticksUntilRain <= (int) LOOKAHEAD_TICKS) {
+            float preFrac = 1.0f - (ticksUntilRain / LOOKAHEAD_TICKS);
+            float targetLead = FRONT_START_M + (FRONT_OVERHEAD - FRONT_START_M) * preFrac;
+            if (frontStrength < 0.02f) {
+                frontLead = targetLead;
+            } else {
+                frontLead += (targetLead - frontLead) * (1.0f - (float) Math.exp(-dt * 0.4));
+            }
+            frontStrength = smoothstep(0.0f, 0.10f, preFrac);
+            rainMorph = Math.max(0.0f, rainMorph - dt * 0.12f);
+            float targetTh = willThunder ? 0.85f : 0.0f;
+            frontThunder += (targetTh - frontThunder) * (1.0f - (float) Math.exp(-dt * 0.20));
+            if (willThunder) {
+                targetSupercell = smoothstep(0.05f, 0.35f, preFrac);
+                if (!supercellPlaced) placeSupercellUpwind(camX, camZ, 3600.0f);
+            }
+            displayStatus = String.format("Rain Front %.1f km Away (%ds)", Math.max(0.0f, -frontLead / 1000.0f), ticksUntilRain / 20);
+        } else {
+            if (frontStrength > 0.001f || rainMorph > 0.001f) {
+                frontStrength = Math.max(0.0f, frontStrength - dt * 0.14f);
+                rainMorph = Math.max(0.0f, rainMorph - dt * 0.16f);
+                frontLead += dt * 180.0f;
+                if (frontStrength <= 0.001f && rainMorph <= 0.001f) {
+                    frontLead = -14000.0f;
+                    frontThunder = 0.0f;
+                }
+            }
+        }
+
+        if (targetSupercell > 0.05f) {
+            if (!supercellPlaced) {
+                placeSupercellAhead(camX, camZ, camYaw, 2600.0f);
+            }
+            driftSupercell(dt, spectrum.cloudWindSpeed, camX, camZ, camYaw);
+        } else if (supercellActive < 0.01f) {
+            supercellPlaced = false;
+        }
+        supercellActive += (targetSupercell - supercellActive) * (rerolled ? 1.0f : (1.0f - (float) Math.exp(-dt * 0.45)));
+
+        if (rerolled) {
+            sendActionBar("Auto Sky: " + base.name);
+        }
+        activeRegimeName = displayStatus;
+        spectrum.activeRegimeName = displayStatus;
+
+        float k = rerolled ? 1.0f : (1.0f - (float) Math.exp(-dt * 0.22));
+        lowGenus = base.lowGenus;
+        midGenus = base.midGenus;
+        highGenus = base.highGenus;
+
+        float covBias = (spectrum.cloudCoverage - 0.55f) * 0.45f;
+        float targetCov = Math.max(0.0f, Math.min(0.96f, base.lowCov + covBias));
+
+        float frontOverheadDark = Math.max(
+            smoothstep(-3200.0f, 3200.0f, frontLead) * frontStrength,
+            rainMorph
+        ) * (0.78f - frontThunder * 0.08f);
+        targetDarken = Math.max(targetDarken, frontOverheadDark);
+
+        lowAlt      += (base.lowAlt   - lowAlt)      * k;
+        lowCov      += (targetCov     - lowCov)      * k;
+        midAlt      += (base.midAlt   - midAlt)      * k;
+        midOp       += (base.midOp    - midOp)       * k;
+        highAlt     += (base.highAlt  - highAlt)     * k;
+        highOp      += (base.highOp   - highOp)      * k;
+        stormDarken += (targetDarken  - stormDarken) * (1.0f - (float) Math.exp(-dt * 0.28));
+        // Smooth physical ground wetness (wets over ~22s in rain, dries slowly over ~55s after storm)
+        float targetWet;
+        if (spectrum.wetMode == 1) {
+            targetWet = 1.0f;
+        } else if (spectrum.wetMode == 2) {
+            targetWet = 0.0f;
+        } else {
+            float liveRain = (world != null) ? world.getRainGradient(tickDelta) : 0.0f;
+            targetWet = Math.max(liveRain, Math.max(rainMorph, spectrum.testStormFront ? 0.85f : 0.0f));
+        }
+        float wetRate = (targetWet > terrainWetness) ? 0.085f : 0.032f;
+        if (spectrum.wetMode != 0) wetRate = 1.2f;
+        terrainWetness += (targetWet - terrainWetness) * (1.0f - (float) Math.exp(-dt * wetRate));
+    }
+
+    private void placeSupercellAhead(float camX, float camZ, float camYaw, float dist) {
+        double rad = Math.toRadians(camYaw + 8.0);
+        float fx = (float) -Math.sin(rad);
+        float fz = (float) Math.cos(rad);
+        supercellX = camX + fx * dist;
+        supercellY = 175.0f;
+        supercellZ = camZ + fz * dist;
+        supercellVariant = Math.floorMod(lastRerollCount + currentRegimeIdx, 4);
+        supercellPlaced = true;
+    }
+
+    private void placeSupercellUpwind(float camX, float camZ, float dist) {
+        supercellX = camX - windDirX * dist;
+        supercellY = 175.0f;
+        supercellZ = camZ - windDirZ * dist;
+        supercellVariant = Math.floorMod(lastRerollCount + 1, 4);
+        supercellPlaced = true;
+    }
+
+    private void driftSupercell(float dt, float windSpeed, float camX, float camZ, float camYaw) {
+        supercellX += windDirX * windSpeed * dt * 0.75f;
+        supercellZ += windDirZ * windSpeed * dt * 0.75f;
+        float dx = supercellX - camX;
+        float dz = supercellZ - camZ;
+        if (dx * dx + dz * dz > 12000.0f * 12000.0f) {
+            placeSupercellAhead(camX, camZ, camYaw, 3200.0f);
+        }
+    }
+
+    private int pickWeightedIndex(long slot) {
+        float roll = hash01((slot + 37L) * 1664525L + 1013904223L);
+        float acc = 0.0f;
+        for (int i = 0; i < CLEAR_REGIMES.length; i++) {
+            acc += CLEAR_REGIMES[i].weight;
+            if (roll <= acc) return i;
+        }
+        return 0;
+    }
+
+    private static int[] getSingleplayerWeatherCountdown() {
+        IntegratedServer server = MinecraftClient.getInstance().getServer();
+        if (server == null) return new int[] { -1, 0 };
+        ServerWorldProperties props = server.getSaveProperties().getMainWorldProperties();
+        if (props.isRaining()) {
+            return new int[] { 0, props.isThundering() ? 1 : 0 };
+        }
+        int clearT = props.getClearWeatherTime();
+        int rainT = props.getRainTime();
+        int thunderT = props.getThunderTime();
+        // Accurate MC 1.21.1 ServerWorld.tickWeather countdown (avoids stale rainTime double-counting)
+        int ticksUntilRain = (clearT > 0) ? clearT : rainT;
+        int willThunder = (thunderT > 0 && thunderT <= ticksUntilRain + 600) ? 1 : 0;
+        return new int[] { ticksUntilRain, willThunder };
+    }
+
+    private static void sendActionBar(String msg) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc.player != null) {
+            mc.player.sendMessage(Text.literal(msg), true);
+        }
+    }
+
+    private static float smoothstep(float e0, float e1, float x) {
+        float t = Math.max(0.0f, Math.min(1.0f, (x - e0) / Math.max(e1 - e0, 1e-5f)));
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static float hash01(long x) {
+        x ^= (x >>> 33);
+        x *= 0xff51afd7ed558ccdL;
+        x ^= (x >>> 33);
+        return ((x >>> 40) & 0xFFFFFFL) / 16777216.0f;
+    }
+}
