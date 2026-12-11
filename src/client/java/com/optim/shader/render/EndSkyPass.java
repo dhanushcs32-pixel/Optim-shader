@@ -6,7 +6,11 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.BufferRenderer;
+import net.minecraft.server.integrated.IntegratedServer;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.world.World;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.opengl.GL11;
@@ -31,17 +35,25 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 4-Pass Hardware Early-Z Culled Deep-Space End Sky Engine:
+ * 5-Pass Hardware Early-Z Culled Deep-Space End Sky Engine:
  *   Pass 1: 4-strip 16K-wide starless Galactic Belt (GL_TEXTURE_2D_ARRAY) + vacuum sky
- *   Pass 2: Universal manifest-driven Tier 2-4 starless deep-sky plates (CPU frustum-culled 6x6 optical-infinity tangent meshes)
+ *   Pass 2: Universal manifest-driven Tier 2-4 starless deep-sky plates (CPU frustum-culled 6x6 tangent meshes)
  *   Pass 3: Tier 1 Near-Field Carina OB1 (Cosmic Cliffs, NGC 3293, Great Carina, Mystic Mountain, Eta Carinae)
- *   Pass 4: 223,515 real GPU Gaia DR3 + cluster stars (24-sector CPU frustum-culled, Screen blend)
+ *   Pass 4: 211K+ real GPU Gaia DR3 & cluster stars (24-sector CPU frustum-culled, Screen blend)
+ *   Pass 5: Deterministic Star-to-Star Deep-Space Comets (Keplerian parabolic flyby, CO+ ion tail,
+ *           curved syndyne dust tail, C2 emerald coma â€” 100% persistent across relogs & reconnects)
  */
 public class EndSkyPass {
     private static final int CLIFFS_W = 192, CLIFFS_H = 128, CLIFFS_D = 128;
     private static final int CARINA_W = 192, CARINA_H = 128, CARINA_D = 192;
     private static final int NOISE_N  = 64;
     private static final int PLATE_GRID_N = 6;
+
+    // Comet apparition schedule (deterministic from worldSeed + world.getTime())
+    private static final boolean ENABLE_COMETS     = false;
+    private static final long   COMET_EPOCH_TICKS = 8400L; // 7 real-world minutes per epoch
+    private static final double COMET_SPAWN_PROB  = 0.80;  // 80% of epochs spawn a comet (2.7..4.8 min each)
+    private static final Vector3f HD92206_DIR = new Vector3f(-0.527f, 0.616f, -0.586f).normalize();
 
     private static final String[] MW_STRIP_FILES = {
         "/assets/optimshader/textures/end/mw_strip_0.png",
@@ -102,7 +114,6 @@ public class EndSkyPass {
                 -right0.z * st + up0.z * ct
             ).mul(halfH);
 
-            // Column-major basis: col0 = right*halfW, col1 = up*halfH, col2 = fwd
             this.basis = new Matrix4f(
                 right.x, right.y, right.z, 0f,
                 up.x,    up.y,    up.z,    0f,
@@ -112,10 +123,32 @@ public class EndSkyPass {
         }
     }
 
+    private static final class CometState {
+        boolean active = false;
+        long    epochId = -1;
+        float   progress = 0f;
+        float   perihelionAu = 0.6f;
+
+        final Vector3f headDir = new Vector3f();
+        final Vector3f ionDir  = new Vector3f();
+        final Vector3f perpDir = new Vector3f();
+        final Vector3f cullCenter = new Vector3f();
+        final Matrix4f basis = new Matrix4f();
+        float cullSinHalf = 0.25f;
+
+        float antiTailDirX = -1f, antiTailDirY = 0f;
+        float coreBright = 0f, comaBright = 0f, tailBright = 0f;
+        float ionLen = 0.10f, dustLen = 0.08f;
+        float dustSlope = 0.12f, dustBend = 0.28f, dustWidth = 0.14f;
+        float dustRatio = 0.8f, ionRatio = 0.8f, comaGreen = 0.7f, antiTailAmt = 0f;
+        float cometSeed = 0f;
+    }
+
     private SkyShaderProgram bgShader;
     private SkyShaderProgram plateShader;
     private SkyShaderProgram skyShader;
     private SkyShaderProgram starShader;
+    private SkyShaderProgram cometShader;
 
     private int emptyVao = 0;
     private int plateVao = 0;
@@ -137,6 +170,14 @@ public class EndSkyPass {
     private int mwBeltArrayTex = 0;      private boolean hasMwBelt = false;
 
     private final List<ManifestPlate> manifestPlates = new ArrayList<>();
+
+    // Real Gaia DR3 background star anchor pool for star-to-star comet trajectories
+    private float[] cometAnchorDirs = new float[0];
+    private int     cometAnchorCount = 0;
+    private final CometState activeComet = new CometState();
+    private long  lastWorldTick = Long.MIN_VALUE;
+    private float lastWorldTickElapsed = 0f;
+    private long  lastLoggedCometKey = Long.MIN_VALUE;
 
     private int starVao = 0;
     private int starVbo = 0;
@@ -179,6 +220,12 @@ public class EndSkyPass {
             starShader = new SkyShaderProgram(
                 "/assets/optimshader/shaders/end_stars.vsh",
                 "/assets/optimshader/shaders/end_stars.fsh"
+            );
+        }
+        if (ENABLE_COMETS && cometShader == null) {
+            cometShader = new SkyShaderProgram(
+                "/assets/optimshader/shaders/end_comet.vsh",
+                "/assets/optimshader/shaders/end_comet.fsh"
             );
         }
         if (emptyVao == 0) {
@@ -237,6 +284,261 @@ public class EndSkyPass {
         if (!starsLoaded) {
             starsLoaded = true;
             loadPartitionedStarVbo();
+        }
+    }
+
+    // ========================================================================
+    // Deterministic Star-to-Star Keplerian Deep-Space Comet Physics
+    // ========================================================================
+    private static long mix64(long z) {
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
+    }
+
+    private static double rand01(long state) {
+        return ((mix64(state) >>> 11) * (1.0 / (1L << 53)));
+    }
+
+    private static double smoothstepD(double e0, double e1, double x) {
+        double t = Math.max(0.0, Math.min(1.0, (x - e0) / (e1 - e0)));
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    // Closed-form analytic Barker's equation solver for parabolic Keplerian orbits: D^3 + 3D = 3M
+    private static double solveBarker(double m) {
+        double half3M = 1.5 * m;
+        double root = Math.sqrt(1.0 + half3M * half3M);
+        return Math.cbrt(half3M + root) + Math.cbrt(half3M - root);
+    }
+
+    private void getAnchorStarDir(int idx, Vector3f out) {
+        if (cometAnchorCount > 0) {
+            int i = Math.floorMod(idx, cometAnchorCount) * 3;
+            out.set(cometAnchorDirs[i], cometAnchorDirs[i + 1], cometAnchorDirs[i + 2]);
+            return;
+        }
+        // Fallback deterministic unit sphere point if star file absent
+        double u = rand01(idx * 0x9E3779B97F4A7C15L) * 2.0 - 1.0;
+        double a = rand01(idx * 0x9E3779B97F4A7C15L + 17L) * Math.PI * 2.0;
+        double r = Math.sqrt(Math.max(0.0, 1.0 - u * u));
+        out.set((float) (r * Math.cos(a)), (float) (0.15 + 0.65 * Math.abs(u)), (float) (r * Math.sin(a))).normalize();
+    }
+
+    private static Vector3f evalOrbitDir(Vector3f s0, Vector3f s1, Vector3f orbitN, double s, double bowRad, Vector3f out) {
+        double dot = Math.max(-0.999, Math.min(0.999, s0.dot(s1)));
+        double omega = Math.acos(dot);
+        double sinO = Math.sin(omega);
+        float w0, w1;
+        if (sinO < 1e-4) {
+            w0 = (float) (1.0 - s);
+            w1 = (float) s;
+        } else {
+            w0 = (float) (Math.sin((1.0 - s) * omega) / sinO);
+            w1 = (float) (Math.sin(s * omega) / sinO);
+        }
+        float bow = (float) (Math.sin(Math.PI * s) * bowRad);
+        out.set(
+            s0.x * w0 + s1.x * w1 + orbitN.x * bow,
+            s0.y * w0 + s1.y * w1 + orbitN.y * bow,
+            s0.z * w0 + s1.z * w1 + orbitN.z * bow
+        ).normalize();
+        return out;
+    }
+
+    private static String formatCompass(Vector3f d) {
+        // Minecraft world coords: -Z = N, +X = E, +Z = S, -X = W
+        double az = Math.toDegrees(Math.atan2(d.x, -d.z));
+        if (az < 0.0) az += 360.0;
+        double el = Math.toDegrees(Math.asin(Math.max(-1.0, Math.min(1.0, d.y))));
+        String[] dirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        String card = dirs[(int) Math.round(az / 45.0) & 7];
+        return String.format("Az %.0f deg %s, El %+.0f deg", az, card, el);
+    }
+
+    private boolean evaluateCometEpoch(long epoch, double worldTicks, long worldSeed, CometState out) {
+        long h = mix64(worldSeed ^ (epoch * 0x9E3779B97F4A7C15L) ^ 0xC0AE7B123456789AL);
+        if (rand01(h + 1L) > COMET_SPAWN_PROB) return false;
+
+        double startOffset = 200.0 + rand01(h + 2L) * 2400.0;
+        double duration    = 3200.0 + rand01(h + 3L) * 2600.0; // 2.7..4.8 min random transit speed
+        double startTick   = (double) epoch * (double) COMET_EPOCH_TICKS + startOffset;
+        double endTick     = startTick + duration;
+
+        if (worldTicks < startTick || worldTicks > endTick) return false;
+
+        // Deterministic star-to-star anchor selection from real Gaia DR3 stars
+        int poolN = Math.max(cometAnchorCount, 256);
+        int idx0 = (int) Math.floorMod(mix64(h + 11L), poolN);
+        Vector3f s0 = new Vector3f();
+        Vector3f s1 = new Vector3f();
+        getAnchorStarDir(idx0, s0);
+
+        int idx1 = (idx0 + 37) % poolN;
+        for (int attempt = 0; attempt < 28; attempt++) {
+            int cand = (int) Math.floorMod(mix64(h + 23L + attempt * 7L), poolN);
+            getAnchorStarDir(cand, s1);
+            float dp = s0.dot(s1);
+            // Angular transit between 32 deg and 106 deg, keeping arc generally above lower void
+            if (dp > -0.28f && dp < 0.85f && (s0.y + s1.y) > -0.25f) {
+                idx1 = cand;
+                break;
+            }
+        }
+        getAnchorStarDir(idx1, s1);
+
+        Vector3f orbitN = new Vector3f(s0).cross(s1);
+        if (orbitN.lengthSquared() < 1e-5f) orbitN.set(0f, 1f, 0f);
+        else orbitN.normalize();
+
+        double bowRad = (rand01(h + 5L) * 2.0 - 1.0) * 0.22;
+        double qAu    = 0.34 + rand01(h + 6L) * 0.68; // perihelion distance 0.34..1.02 AU
+        double mMax   = 2.6 + rand01(h + 7L) * 1.4;
+
+        // Keplerian parabolic time progression (slow near stars, fastest at perihelion!)
+        double uLin = (worldTicks - startTick) / duration; // 0..1
+        double tau  = uLin * 2.0 - 1.0;                    // -1..+1
+        double dCur = solveBarker(tau * mMax);
+        double dMax = solveBarker(mMax);
+        double s    = (Math.atan(dCur) / Math.atan(dMax)) * 0.5 + 0.5; // 0 at S0, 0.5 at perihelion, 1 at S1
+
+        Vector3f head = evalOrbitDir(s0, s1, orbitN, s, bowRad, out.headDir);
+        double eps = 0.0025;
+        Vector3f pPrev = evalOrbitDir(s0, s1, orbitN, Math.max(0.0, s - eps), bowRad, new Vector3f());
+        Vector3f pNext = evalOrbitDir(s0, s1, orbitN, Math.min(1.0, s + eps), bowRad, new Vector3f());
+        Vector3f velTan = pNext.sub(pPrev);
+        velTan.fma(-velTan.dot(head), head);
+        if (velTan.lengthSquared() < 1e-8f) velTan.set(orbitN);
+        else velTan.normalize();
+
+        // Physical distance & sublimation activity (real comet brightness & tail growth curve)
+        double rAu      = qAu * (1.0 + dCur * dCur);
+        double activity = Math.max(0.0, Math.min(1.0, Math.pow(qAu / rAu, 1.55)));
+        double brightMul = 0.52 + 0.92 * Math.pow(0.45 / Math.max(qAu, 0.28), 0.62);
+
+        double starEnv = smoothstepD(0.0, 0.055, s) * smoothstepD(1.0, 0.945, s);
+        double comaEnv = smoothstepD(0.04, 0.24, s) * smoothstepD(0.96, 0.76, s);
+        double tailEnv = smoothstepD(0.08, 0.34, s) * smoothstepD(0.92, 0.66, s);
+
+        out.active       = true;
+        out.epochId      = epoch;
+        out.progress     = (float) uLin;
+        out.perihelionAu = (float) qAu;
+
+        out.coreBright   = (float) (starEnv * (0.16 + 1.40 * activity * brightMul));
+        out.comaBright   = (float) (comaEnv * Math.pow(activity, 1.15) * brightMul);
+        out.tailBright   = (float) (tailEnv * Math.pow(activity, 1.32) * brightMul);
+
+        // True 3D anti-stellar vector from HD 92206 + 4.5 deg stellar-wind aberration behind velocity
+        Vector3f antiStar3D = new Vector3f(-HD92206_DIR.x, -HD92206_DIR.y, -HD92206_DIR.z)
+            .fma(-0.08f, velTan).normalize();
+        Vector3f ionProj = new Vector3f(antiStar3D).fma(-antiStar3D.dot(head), head);
+        float foreshorten = ionProj.length();
+        if (foreshorten < 0.12f) {
+            ionProj.set(-velTan.x, -velTan.y, -velTan.z);
+            foreshorten = 0.28f;
+        }
+        ionProj.normalize();
+        out.ionDir.set(ionProj);
+        out.perpDir.set(head).cross(out.ionDir).normalize();
+
+        // Project -velTan into (ionDir, perpDir) to determine physical curved dust tail deflection
+        float negVelY = (-velTan.x * out.perpDir.x - velTan.y * out.perpDir.y - velTan.z * out.perpDir.z);
+        float curveSign = (negVelY >= 0f) ? 1f : -1f;
+        float curveAmt  = Math.max(0.18f, Math.min(0.92f, Math.abs(negVelY)));
+
+        // Prograde +velTan direction in (ion, perp) for optional perspective anti-tail
+        float atX = velTan.dot(out.ionDir);
+        float atY = velTan.dot(out.perpDir);
+        float atL = (float) Math.sqrt(atX * atX + atY * atY);
+        if (atL > 1e-4f) { out.antiTailDirX = atX / atL; out.antiTailDirY = atY / atL; }
+        else             { out.antiTailDirX = -1f;       out.antiTailDirY = 0f; }
+
+        // Unique per-comet composition & angular scale (subtle telescopic to Great Comet!)
+        float scaleMul   = (float) ((0.65 + rand01(h + 8L) * 0.95) * Math.pow(0.55 / Math.max(qAu, 0.30), 0.45));
+        float perspScale = 0.32f + 0.68f * Math.min(1.0f, foreshorten);
+        float growth     = (float) (tailEnv * (0.28 + 0.72 * Math.pow(activity, 0.85)));
+
+        out.ionLen       = Math.max(0.015f, Math.min(0.28f, 0.145f * scaleMul * perspScale * growth));
+        out.dustLen      = Math.max(0.014f, Math.min(0.24f, 0.118f * scaleMul * (0.45f + 0.55f * perspScale) * growth));
+        out.dustSlope    = curveSign * (0.06f + 0.11f * curveAmt);
+        out.dustBend     = curveSign * (0.18f + 0.28f * curveAmt);
+        out.dustWidth    = 0.11f + (float) rand01(h + 9L) * 0.08f;
+        out.dustRatio    = 0.48f + (float) rand01(h + 10L) * 0.52f;
+        out.ionRatio     = 0.48f + (float) rand01(h + 12L) * 0.52f;
+        out.comaGreen    = 0.35f + (float) rand01(h + 13L) * 0.65f;
+        out.antiTailAmt  = (rand01(h + 14L) < 0.28) ? (float) (0.25 + 0.35 * activity) : 0.0f;
+        out.cometSeed    = (float) rand01(h + 15L) * 100.0f;
+
+        // Exact gnomonic bounding mesh covering nucleus + coma + anti-tail + full ion & curved dust tails
+        float antiLen = (out.antiTailAmt > 0.01f) ? (out.dustLen * 0.42f) : 0.0f;
+        float xMin = -Math.max(0.036f, antiLen + 0.028f);
+        float xMax = Math.max(out.ionLen, out.dustLen) * 1.38f + 0.032f;
+
+        float xTip = out.dustLen * 1.32f;
+        float yTip = out.dustSlope * xTip + out.dustBend * out.dustLen * (1.32f * 1.32f);
+        float yPad = out.dustLen * out.dustWidth * 2.15f + 0.045f;
+        float yMin = Math.min(-yPad, yTip - yPad);
+        float yMax = Math.max( yPad, yTip + yPad);
+
+        float cx = 0.5f * (xMin + xMax);
+        float cy = 0.5f * (yMin + yMax);
+        float hx = Math.min(0.55f, 0.5f * (xMax - xMin));
+        float hy = Math.min(0.55f, 0.5f * (yMax - yMin));
+
+        float c2x = head.x + out.ionDir.x * cx + out.perpDir.x * cy;
+        float c2y = head.y + out.ionDir.y * cx + out.perpDir.y * cy;
+        float c2z = head.z + out.ionDir.z * cx + out.perpDir.z * cy;
+        out.basis.set(
+            out.ionDir.x * hx,  out.ionDir.y * hx,  out.ionDir.z * hx,  0f,
+            out.perpDir.x * hy, out.perpDir.y * hy, out.perpDir.z * hy, 0f,
+            c2x,                c2y,                c2z,                0f,
+            0f,                 0f,                 0f,                 1f
+        );
+        out.cullCenter.set(c2x, c2y, c2z).normalize();
+        float diag = (float) Math.atan(Math.sqrt(hx * hx + hy * hy));
+        out.cullSinHalf = (float) Math.sin(Math.min(diag + 0.04f, Math.PI * 0.49));
+        return true;
+    }
+
+    private void updateCometState(double smoothTicks, long worldSeed) {
+        activeComet.active = false;
+        long curEpoch = Math.floorDiv((long) Math.floor(smoothTicks), COMET_EPOCH_TICKS);
+
+        // Check current and previous epoch (handles comets overlapping an epoch boundary cleanly)
+        if (!evaluateCometEpoch(curEpoch, smoothTicks, worldSeed, activeComet)) {
+            evaluateCometEpoch(curEpoch - 1L, smoothTicks, worldSeed, activeComet);
+        }
+
+        // One-shot clean console status whenever an apparition starts or space turns quiet
+        long logKey = activeComet.active ? (activeComet.epochId * 2L + 1L) : (curEpoch * 2L);
+        if (logKey != lastLoggedCometKey) {
+            lastLoggedCometKey = logKey;
+            if (activeComet.active) {
+                System.out.println(String.format(
+                    "[OptimShader] Comet #%d ACTIVE (%.0f%% transit, q=%.2f AU, %s)",
+                    activeComet.epochId, activeComet.progress * 100f,
+                    activeComet.perihelionAu, formatCompass(activeComet.headDir)
+                ));
+            } else {
+                // Find next upcoming comet for diagnostics
+                for (long e = curEpoch; e <= curEpoch + 5L; e++) {
+                    long h = mix64(worldSeed ^ (e * 0x9E3779B97F4A7C15L) ^ 0xC0AE7B123456789AL);
+                    if (rand01(h + 1L) > COMET_SPAWN_PROB) continue;
+                    double startTick = (double) e * (double) COMET_EPOCH_TICKS + 200.0 + rand01(h + 2L) * 2400.0;
+                    if (startTick > smoothTicks) {
+                        int poolN = Math.max(cometAnchorCount, 256);
+                        int idx0 = (int) Math.floorMod(mix64(h + 11L), poolN);
+                        Vector3f s0 = new Vector3f();
+                        getAnchorStarDir(idx0, s0);
+                        System.out.println(String.format(
+                            "[OptimShader] Deep space quiet â€” next Comet #%d emerges in %.0fs (%s)",
+                            e, (startTick - smoothTicks) / 20.0, formatCompass(s0)
+                        ));
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -301,7 +603,7 @@ public class EndSkyPass {
             } else if (root.isJsonObject()) {
                 JsonObject ro = root.getAsJsonObject();
                 for (String key : new String[]{"plates", "objects", "entries", "items"}) {
-                    if (ro.has(key) && ro.get(key).isJsonArray()) { arr = ro.getAsJsonArray(); break; }
+                    if (ro.has(key) && ro.get(key).isJsonArray()) { arr = ro.get(key).getAsJsonArray(); break; }
                 }
             }
             if (arr == null) return;
@@ -405,10 +707,10 @@ public class EndSkyPass {
         GL11.glBindTexture(GL12.GL_TEXTURE_3D, tex);
         GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_BASE_LEVEL, 0);
         GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_MAX_LEVEL, 0);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_WRAP_S, wrapMode);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_WRAP_T, wrapMode);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_S, wrapMode);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_T, wrapMode);
         GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_R, wrapMode);
         try (GlUnpackGuard ignored = new GlUnpackGuard(1)) {
             GL12.glTexImage3D(GL12.GL_TEXTURE_3D, 0, GL11.GL_RGBA8, w, h, d, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
@@ -567,6 +869,27 @@ public class EndSkyPass {
         if (rows == null || rows.isEmpty()) rows = loadCsvStars("/assets/optimshader/textures/end/end_gaia_stars.csv");
         if (rows == null || rows.isEmpty()) return;
 
+        // Build deterministic pool of 1,024 real sky stars (above lower void, clean of hero spikes)
+        // so every comet literally emerges from and vanishes into a real cataloged star!
+        List<float[]> anchorCandidates = new ArrayList<>(1024);
+        for (float[] s : rows) {
+            if (s[7] < 0.5f && s[6] >= 0.20f && s[6] <= 0.46f && s[1] > -0.22f) {
+                anchorCandidates.add(s);
+            }
+        }
+        int anchorCap = Math.min(anchorCandidates.size(), 1024);
+        if (anchorCap > 0) {
+            cometAnchorDirs = new float[anchorCap * 3];
+            cometAnchorCount = anchorCap;
+            int step = Math.max(1, anchorCandidates.size() / anchorCap);
+            for (int i = 0; i < anchorCap; i++) {
+                float[] s = anchorCandidates.get((i * step) % anchorCandidates.size());
+                cometAnchorDirs[i * 3]     = s[0];
+                cometAnchorDirs[i * 3 + 1] = s[1];
+                cometAnchorDirs[i * 3 + 2] = s[2];
+            }
+        }
+
         List<float[]> keptSpikes = new ArrayList<>(24);
         final float minSpikeDot = 0.99905f;
         for (float[] s : rows) {
@@ -633,7 +956,7 @@ public class EndSkyPass {
             GL20.glEnableVertexAttribArray(1); GL20.glVertexAttribPointer(1, 3, GL11.GL_FLOAT, false, stride, 3L * Float.BYTES);
             GL20.glEnableVertexAttribArray(2); GL20.glVertexAttribPointer(2, 2, GL11.GL_FLOAT, false, stride, 6L * Float.BYTES);
             GL20.glEnableVertexAttribArray(3); GL20.glVertexAttribPointer(3, 2, GL11.GL_FLOAT, false, stride, 8L * Float.BYTES);
-            System.out.println("[OptimShader] Loaded " + rows.size() + " End stars into 24 frustum-culled sky sectors");
+            System.out.println("[OptimShader] Loaded " + rows.size() + " End stars (" + cometAnchorCount + " comet anchor stars)");
         } finally {
             GL30.glBindVertexArray(prevVao);
             GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, prevVbo);
@@ -725,6 +1048,32 @@ public class EndSkyPass {
         ensureInit();
         if (bgShader == null || skyShader == null || emptyVao == 0 || volNoiseTex == 0) return;
 
+        // Gather deterministic world time & persistent world/server seed
+        long worldTicks = 0L;
+        long worldSeed  = 0x5EEDC0DE1234L;
+        boolean paused  = false;
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc != null) {
+            paused = mc.isPaused();
+            if (mc.world != null) {
+                worldTicks = mc.world.getTime();
+            }
+            IntegratedServer srv = mc.getServer();
+            if (srv != null) {
+                ServerWorld endW = srv.getWorld(World.END);
+                if (endW != null) worldSeed = endW.getSeed();
+            } else if (mc.getCurrentServerEntry() != null && mc.getCurrentServerEntry().address != null) {
+                worldSeed = mc.getCurrentServerEntry().address.hashCode() * 0x9E3779B97F4A7C15L;
+            }
+        }
+        if (worldTicks != lastWorldTick) {
+            lastWorldTick = worldTicks;
+            lastWorldTickElapsed = elapsedSec;
+        }
+        float subTick = paused ? 0f : Math.max(0f, Math.min(0.99f, (elapsedSec - lastWorldTickElapsed) * 20.0f));
+        double smoothTicks = (double) worldTicks + (double) subTick;
+        if (ENABLE_COMETS) updateCometState(smoothTicks, worldSeed);
+
         invProj.set(projMat).invert();
         invView.set(viewMat).invert();
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewportBuf);
@@ -760,9 +1109,7 @@ public class EndSkyPass {
         RenderSystem.disableCull();
         RenderSystem.disableBlend();
 
-        // --------------------------------------------------------------------
         // PASS 1: Vacuum Space + 4-Strip Starless Galactic Belt
-        // --------------------------------------------------------------------
         GL13.glActiveTexture(GL13.GL_TEXTURE0); GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, mwBeltArrayTex);
         GL13.glActiveTexture(GL13.GL_TEXTURE1); GL11.glBindTexture(GL11.GL_TEXTURE_2D, milkyWayTex);
 
@@ -778,9 +1125,7 @@ public class EndSkyPass {
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
         bgShader.unbind();
 
-        // --------------------------------------------------------------------
-        // PASS 2: All 16 Tier 2-4 Starless Manifest Plates (CPU Frustum-Culled!)
-        // --------------------------------------------------------------------
+        // PASS 2: All 16 Tier 2-4 Starless Manifest Plates (CPU Frustum-Culled)
         if (plateShader != null && plateVao != 0 && !manifestPlates.isEmpty()) {
             RenderSystem.enableBlend();
             RenderSystem.blendFunc(GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
@@ -805,9 +1150,7 @@ public class EndSkyPass {
             plateShader.unbind();
         }
 
-        // --------------------------------------------------------------------
-        // PASS 3: Tier 1 Near-Field Carina OB1 (Skipped Completely If Off-Screen!)
-        // --------------------------------------------------------------------
+        // PASS 3: Tier 1 Near-Field Carina OB1
         if (visibleMask != 0) {
             RenderSystem.enableBlend();
             RenderSystem.blendFunc(GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
@@ -852,9 +1195,7 @@ public class EndSkyPass {
             skyShader.unbind();
         }
 
-        // --------------------------------------------------------------------
-        // PASS 4: 223,515 Real GPU Gaia DR3 & Cluster Stars (24-Sector Culled)
-        // --------------------------------------------------------------------
+        // PASS 4: 211K+ Real GPU Gaia DR3 & Cluster Stars
         if (starShader != null && starVao != 0) {
             RenderSystem.enableBlend();
             RenderSystem.blendFunc(GL11.GL_ONE_MINUS_DST_COLOR, GL11.GL_ONE);
@@ -879,6 +1220,41 @@ public class EndSkyPass {
                 }
             }
             starShader.unbind();
+        }
+
+        // PASS 5: Deterministic Star-to-Star Deep-Space Comet (Frustum-Culled, Zero Idle Cost!)
+        if (ENABLE_COMETS && cometShader != null && plateVao != 0 && activeComet.active && activeComet.coreBright > 0.002f) {
+            if (isUnitConeVisible(viewMat, activeComet.cullCenter.x, activeComet.cullCenter.y, activeComet.cullCenter.z, activeComet.cullSinHalf)) {
+                RenderSystem.enableBlend();
+                RenderSystem.blendFunc(GL11.GL_ONE_MINUS_DST_COLOR, GL11.GL_ONE); // True Screen blend
+
+                cometShader.bind();
+                GL30.glBindVertexArray(plateVao);
+                cometShader.setUniformMatrix4f("uProjMat", projMat);
+                cometShader.setUniformMatrix4f("uViewMat", viewMat);
+                cometShader.setUniformMatrix4f("uCometBasis", activeComet.basis);
+                cometShader.setUniform3f("uHeadDir", activeComet.headDir.x, activeComet.headDir.y, activeComet.headDir.z);
+                cometShader.setUniform3f("uIonDir",  activeComet.ionDir.x,  activeComet.ionDir.y,  activeComet.ionDir.z);
+                cometShader.setUniform3f("uPerpDir", activeComet.perpDir.x, activeComet.perpDir.y, activeComet.perpDir.z);
+                cometShader.setUniform2f("uAntiTailDir", activeComet.antiTailDirX, activeComet.antiTailDirY);
+                cometShader.setUniform1f("uCoreBright",  activeComet.coreBright);
+                cometShader.setUniform1f("uComaBright",  activeComet.comaBright);
+                cometShader.setUniform1f("uTailBright",  activeComet.tailBright);
+                cometShader.setUniform1f("uIonLen",      activeComet.ionLen);
+                cometShader.setUniform1f("uDustLen",     activeComet.dustLen);
+                cometShader.setUniform1f("uDustSlope",   activeComet.dustSlope);
+                cometShader.setUniform1f("uDustBend",    activeComet.dustBend);
+                cometShader.setUniform1f("uDustWidth",   activeComet.dustWidth);
+                cometShader.setUniform1f("uDustRatio",   activeComet.dustRatio);
+                cometShader.setUniform1f("uIonRatio",    activeComet.ionRatio);
+                cometShader.setUniform1f("uComaGreen",   activeComet.comaGreen);
+                cometShader.setUniform1f("uAntiTailAmt", activeComet.antiTailAmt);
+                cometShader.setUniform1f("uCometSeed",   activeComet.cometSeed);
+                cometShader.setUniform1f("uTime",        (float) (smoothTicks / 20.0));
+                cometShader.setUniform1f("uZoomFactor",  zoomFactor);
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, plateVertCount);
+                cometShader.unbind();
+            }
         }
 
         RenderSystem.disableBlend();

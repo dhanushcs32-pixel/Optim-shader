@@ -4,9 +4,12 @@ import com.optim.shader.OptimShaderClient;
 import com.optim.shader.render.SkySpectrumController;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.block.enums.CameraSubmersionType;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.BackgroundRenderer;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.world.World;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -15,8 +18,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Synchronizes Overworld horizon/underwater fog and captures biome-interpolated Nether fog
- * so Nether volumetric cavern haze blends seamlessly across every Nether biome.
+ * Synchronizes Overworld horizon/underwater fog, captures biome-interpolated Nether fog,
+ * and disables atmospheric/boss-bar fog in the vacuum of the End dimension.
  */
 @Mixin(BackgroundRenderer.class)
 public class BackgroundRendererMixin {
@@ -67,5 +70,23 @@ public class BackgroundRendererMixin {
         green = spec.activeFogColor.y;
         blue  = spec.activeFogColor.z;
         RenderSystem.clearColor(red, green, blue, 0.0f);
+    }
+
+    @Inject(method = "applyFog", at = @At("TAIL"))
+    private static void optimshader$disableEndVacuumFog(
+            Camera camera, BackgroundRenderer.FogType fogType, float viewDistance,
+            boolean thickFog, float tickDelta, CallbackInfo ci) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null || client.world == null) return;
+        if (client.world.getRegistryKey() != World.END) return;
+        if (camera.getSubmersionType() != CameraSubmersionType.NONE) return;
+        if (camera.getFocusedEntity() instanceof LivingEntity living) {
+            if (living.hasStatusEffect(StatusEffects.BLINDNESS) || living.hasStatusEffect(StatusEffects.DARKNESS)) {
+                return;
+            }
+        }
+        // Outer space is a vacuum: override vanilla End / Ender Dragon thickFog (12..96 blocks)
+        RenderSystem.setShaderFogStart(10000.0f);
+        RenderSystem.setShaderFogEnd(20000.0f);
     }
 }
