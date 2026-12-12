@@ -67,10 +67,26 @@ public class CloudUniforms {
     private float windOffsetX = 0.0f;
     private float windOffsetZ = 0.0f;
     private float timeSec = 0.0f;
+    private final float[] hazeParams0Buf = new float[4];
+    private final float[] hazeParams1Buf = new float[4];
 
     public float getWindOffsetX() { return windOffsetX; }
     public float getWindOffsetZ() { return windOffsetZ; }
     public Vector3f getSunLin() { return sunLin; }
+
+    public void resetForNonOverworld() {
+        sunsetFactor = 0.0f;
+        duskFactor = 0.0f;
+        twilightDark = 0.0f;
+        manualSpectrum = 0.0f;
+        crepuscularRays = 0.0f;
+        nightFactor = 0.0f;
+        hazeDensity = 0.0f;
+        stormDarken = 0.0f;
+        rainMorph = 0.0f;
+        mcVanillaNight = 0.0f;
+        terrainWetness = 0.0f;
+    }
 
     private static float clamp01(float v) { return Math.max(0.0f, Math.min(1.0f, v)); }
     private static float lerp(float a, float b, float t) { return a + (b - a) * t; }
@@ -93,10 +109,12 @@ public class CloudUniforms {
         float mieSigma = lerp(0.0036f, 0.0072f, sunsetFactor) * (0.45f + 0.75f * hazeAmp);
         float mieMax = lerp(0.46f, 0.68f, sunsetFactor);
 
+        hazeParams0Buf[0] = kFall;   hazeParams0Buf[1] = valleyBase; hazeParams0Buf[2] = valleyMax; hazeParams0Buf[3] = hazeAmp;
+        hazeParams1Buf[0] = mieExp;  hazeParams1Buf[1] = mieSigma;   hazeParams1Buf[2] = sunVis;    hazeParams1Buf[3] = mieMax;
         shader.setUniform3f("uHazeValleyLin", hazeValleyLin.x, hazeValleyLin.y, hazeValleyLin.z);
         shader.setUniform3f("uHazeMieLin", hazeMieLin.x, hazeMieLin.y, hazeMieLin.z);
-        shader.setUniform4fv("uHazeParams0", new float[] { kFall, valleyBase, valleyMax, hazeAmp });
-        shader.setUniform4fv("uHazeParams1", new float[] { mieExp, mieSigma, sunVis, mieMax });
+        shader.setUniform4fv("uHazeParams0", hazeParams0Buf);
+        shader.setUniform4fv("uHazeParams1", hazeParams1Buf);
     }
 
     private static float toLinear(float c) {

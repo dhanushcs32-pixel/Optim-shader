@@ -23,6 +23,9 @@ public class SkySpectrumScreen extends Screen {
 
     private FloatSlider timeSlider;
     private FloatSlider moodSlider;
+    private static final int FUNNEL_COLS = 58;
+    private static final int FUNNEL_ROWS = 14;
+    private static int[] cachedFunnelLut = null;
 
     public SkySpectrumScreen(SkySpectrumController controller) {
         super(Text.literal("Sky Spectrum (K)"));
@@ -268,23 +271,30 @@ public class SkySpectrumScreen extends Screen {
         context.fill(funX - 1, funY - 1, funX + funW + 1, funY + funH + 1, 0xFF1F2B3D);
         context.fill(funX, funY, funX + funW, funY + funH, 0xFF06090F);
 
-        int cols = 58;
-        int rows = 14;
-        for (int ix = 0; ix < cols; ix++) {
-            float fx = (ix + 0.5f) / cols;
+        if (cachedFunnelLut == null) {
+            cachedFunnelLut = new int[FUNNEL_COLS * FUNNEL_ROWS];
+            for (int ix = 0; ix < FUNNEL_COLS; ix++) {
+                float fx = (ix + 0.5f) / FUNNEL_COLS;
+                for (int iy = 0; iy < FUNNEL_ROWS; iy++) {
+                    float fy = (iy + 0.5f) / FUNNEL_ROWS;
+                    cachedFunnelLut[ix * FUNNEL_ROWS + iy] = SkySpectrumController.sampleFunnelArgb(fx, fy);
+                }
+            }
+        }
+        for (int ix = 0; ix < FUNNEL_COLS; ix++) {
+            float fx = (ix + 0.5f) / FUNNEL_COLS;
             float halfH = SkySpectrumController.funnelHalfHeight(fx);
-            int x0 = funX + (ix * funW) / cols;
-            int x1 = funX + ((ix + 1) * funW) / cols;
+            int x0 = funX + (ix * funW) / FUNNEL_COLS;
+            int x1 = funX + ((ix + 1) * funW) / FUNNEL_COLS;
             int bandTop = funY + (int) ((0.5f - halfH) * funH);
             int bandBot = funY + (int) ((0.5f + halfH) * funH);
             int bandH = Math.max(1, bandBot - bandTop);
 
-            for (int iy = 0; iy < rows; iy++) {
-                float fy = (iy + 0.5f) / rows;
-                int y0 = bandTop + (iy * bandH) / rows;
-                int y1 = bandTop + ((iy + 1) * bandH) / rows;
-                int argb = SkySpectrumController.sampleFunnelArgb(fx, fy);
-                context.fill(x0, y0, x1, y1, argb);
+            int base = ix * FUNNEL_ROWS;
+            for (int iy = 0; iy < FUNNEL_ROWS; iy++) {
+                int y0 = bandTop + (iy * bandH) / FUNNEL_ROWS;
+                int y1 = bandTop + ((iy + 1) * bandH) / FUNNEL_ROWS;
+                context.fill(x0, y0, x1, y1, cachedFunnelLut[base + iy]);
             }
         }
 

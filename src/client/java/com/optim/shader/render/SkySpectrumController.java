@@ -379,7 +379,7 @@ public class SkySpectrumController {
         if (world != null) {
             long rawTod = world.getTimeOfDay();
             if (lastObservedMcTime != Long.MIN_VALUE && !syncWorldTime && !playCycle) {
-                if (Math.abs(rawTod - lastObservedMcTime) > 80L) {
+                if (Math.abs(rawTod - lastObservedMcTime) > 600L) {
                     syncWorldTime = true;
                 }
             }

@@ -97,6 +97,7 @@ public class CloudWeatherSystem {
     private int lastRerollCount = 0;
     private int currentRegimeIdx = 0;
     private boolean initializedRegime = false;
+    private long lastRegimeSlot = Long.MIN_VALUE;
     private boolean prevTestFront = false;
     private float testFrontElapsed = 0.0f;
     private boolean supercellPlaced = false;
@@ -104,6 +105,7 @@ public class CloudWeatherSystem {
 
     private void resetForNewWorld() {
         initializedRegime = false;
+        lastRegimeSlot = Long.MIN_VALUE;
         supercellPlaced = false;
         supercellActive = 0.0f;
         frontLead = -14000.0f;
@@ -124,7 +126,8 @@ public class CloudWeatherSystem {
         }
 
         long now = System.nanoTime();
-        float dt = (lastNanos == 0L) ? 0.016f : Math.min((now - lastNanos) * 1e-9f, 0.25f);
+        boolean paused = (MinecraftClient.getInstance() != null && MinecraftClient.getInstance().isPaused());
+        float dt = (paused || lastNanos == 0L) ? (paused ? 0.0f : 0.016f) : Math.min((now - lastNanos) * 1e-9f, 0.25f);
         lastNanos = now;
         double wRad = Math.toRadians(spectrum.windAngleDeg);
         windDirX = (float) Math.cos(wRad);
@@ -188,16 +191,19 @@ public class CloudWeatherSystem {
         }
         lastManualGenus = SkySpectrumController.GENUS_AUTO;
 
+        long slot = (world != null) ? Math.floorDiv(world.getTime(), 12000L) : 0L;
         boolean rerolled = (spectrum.autoRerollCount != lastRerollCount);
         if (rerolled) {
             lastRerollCount = spectrum.autoRerollCount;
+            lastRegimeSlot = slot;
             currentRegimeIdx = (currentRegimeIdx + 1) % CLEAR_REGIMES.length;
             initializedRegime = true;
             supercellPlaced = false;
-        } else if (!initializedRegime) {
-            long slot = (world != null) ? Math.floorDiv(world.getTime(), 12000L) : 0L;
+        } else if (!initializedRegime || slot != lastRegimeSlot) {
+            lastRegimeSlot = slot;
             currentRegimeIdx = pickWeightedIndex(slot);
             initializedRegime = true;
+            supercellPlaced = false;
         }
 
         Regime base = CLEAR_REGIMES[currentRegimeIdx];

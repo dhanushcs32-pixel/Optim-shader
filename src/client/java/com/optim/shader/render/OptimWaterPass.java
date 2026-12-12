@@ -2,15 +2,17 @@ package com.optim.shader.render;
 
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.block.BlockState;
 import net.minecraft.block.enums.CameraSubmersionType;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.BufferRenderer;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.entity.Entity;
-import net.minecraft.entity.vehicle.BoatEntity;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.entity.vehicle.BoatEntity;
 import net.minecraft.fluid.FluidState;
+import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
@@ -21,8 +23,6 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL14;
-import org.lwjgl.opengl.GL15;
-import org.lwjgl.opengl.GL21;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
 
@@ -31,14 +31,17 @@ import java.nio.FloatBuffer;
 
 /**
  * Phase 2 Optim River Physical Optical Water Pass:
- * 1. Captures opaqueColor + opaqueDepth at AFTER_ENTITIES (before translucent water draws)
+ * 1. Captures opaqueColor + opaqueDepth at AFTER_ENTITIES, then updates opaqueColor with post-GI/light frame
  * 2. Captures transDepth at AFTER_TRANSLUCENT (zero OpenGL depth feedback loop)
- * 3. Uses client-synced Heightmap.Type.MOTION_BLOCKING for an exact 256x256 1-block water mask
- * 4. Preserves Minecraft's GL_TEXTURE0..2 bindings so GlStateManager's shadow cache stays synced
+ * 3. Incremental 320x320 (+/-160m) 1-block water mask with -2000 unloaded sentinel, 250ms stream retry,
+ *    and 500ms local 29x29 refresh for immediate bucket/block updates
  */
 public class OptimWaterPass {
-    private static final int WM_RES = 256; // +/-128 blocks at exact 1-block resolution (36% faster rebuild)
+    private static final int WM_RES = 320; // +/-160 blocks at exact 1-block resolution
     private static final float WM_SPAN = (float) WM_RES;
+    private static final float UNLOADED_SENTINEL = -2000.0f;
+    private static final float DRY_SENTINEL = -1000.0f;
+    private static final int LOCAL_REFRESH_RAD = 14; // 29x29 local sub-rect around camera
 
     private static final int MAX_LIVE_WAKES = 4;
     private static final int MAX_TRAIL_WAKES = 12;
@@ -54,14 +57,24 @@ public class OptimWaterPass {
     private int snapH = 0;
     private int snapDepthFmt = 0;
     private int cachedSrcDepthTex = -1;
+    private int cachedSrcDepthW = -1;
+    private int cachedSrcDepthH = -1;
     private int cachedDepthFmt = GL14.GL_DEPTH_COMPONENT24;
 
     private int waterMapTex = 0;
     private FloatBuffer waterMapBuf = null;
+    private FloatBuffer localWaterBuf = null;
+    private final float[] wmCache = new float[WM_RES * WM_RES * 2];
+    private final float[] wmScratch = new float[WM_RES * WM_RES * 2];
     private ClientWorld lastWmWorld = null;
     private float wmCenterX = Float.NaN;
     private float wmCenterZ = Float.NaN;
+    private int wmStartX = Integer.MIN_VALUE;
+    private int wmStartZ = Integer.MIN_VALUE;
+    private boolean wmHadUnloaded = false;
     private long lastWmUpdateNanos = 0L;
+    private long lastLocalRefreshNanos = 0L;
+    private long lastFullRefreshNanos = 0L;
     private final BlockPos.Mutable mutablePos = new BlockPos.Mutable();
 
     private final Matrix4f invProj = new Matrix4f();
@@ -83,11 +96,13 @@ public class OptimWaterPass {
     private long lastWakeNanos = 0L;
 
     private boolean opaqueCaptured = false;
+    private boolean opaqueColorLit = false;
 
     public boolean isReadyToRender(SkySpectrumController spectrum, Camera camera) {
         return opaqueCaptured
             && spectrum.waterMode != 2
-            && camera.getSubmersionType() != CameraSubmersionType.LAVA && camera.getSubmersionType() != CameraSubmersionType.POWDER_SNOW;
+            && camera.getSubmersionType() != CameraSubmersionType.LAVA
+            && camera.getSubmersionType() != CameraSubmersionType.POWDER_SNOW;
     }
 
     private void saveMcTextureUnits() {
@@ -114,6 +129,8 @@ public class OptimWaterPass {
 
         int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
         waterMapBuf = MemoryUtil.memAllocFloat(WM_RES * WM_RES * 2);
+        int localSide = LOCAL_REFRESH_RAD * 2 + 1;
+        localWaterBuf = MemoryUtil.memAllocFloat(localSide * localSide * 2);
         GL13.glActiveTexture(GL13.GL_TEXTURE9);
         int prevTex9 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         try {
@@ -135,9 +152,9 @@ public class OptimWaterPass {
         }
     }
 
-    private int getDepthInternalFormat(int srcDepthTex) {
+    private int getDepthInternalFormat(int srcDepthTex, int w, int h) {
         if (srcDepthTex <= 0) return GL14.GL_DEPTH_COMPONENT24;
-        if (srcDepthTex == cachedSrcDepthTex) {
+        if (srcDepthTex == cachedSrcDepthTex && w == cachedSrcDepthW && h == cachedSrcDepthH) {
             return cachedDepthFmt;
         }
         int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
@@ -149,6 +166,8 @@ public class OptimWaterPass {
         GL13.glActiveTexture(prevActive);
 
         cachedSrcDepthTex = srcDepthTex;
+        cachedSrcDepthW = w;
+        cachedSrcDepthH = h;
         cachedDepthFmt = (fmt != 0) ? fmt : GL14.GL_DEPTH_COMPONENT24;
         return cachedDepthFmt;
     }
@@ -192,7 +211,7 @@ public class OptimWaterPass {
     private boolean ensureSnapshots(int w, int h, int srcDepthTex, int prevDrawFbo, int prevReadFbo) {
         w = Math.max(64, w);
         h = Math.max(64, h);
-        int depthFmt = getDepthInternalFormat(srcDepthTex);
+        int depthFmt = getDepthInternalFormat(srcDepthTex, w, h);
         if (opaqueFbo != 0 && transDepthFbo != 0 && snapW == w && snapH == h && snapDepthFmt == depthFmt) {
             return true;
         }
@@ -253,85 +272,194 @@ public class OptimWaterPass {
         return true;
     }
 
+    private void sampleWaterColumn(WorldChunk chunk, int wx, int wz, int seaLevel, int bottomY, float[] outArr, int outIdx) {
+        float topY = DRY_SENTINEL;
+        float botY = DRY_SENTINEL;
+        int lx = wx & 15;
+        int lz = wz & 15;
+        int mb = chunk.sampleHeightmap(Heightmap.Type.MOTION_BLOCKING, lx, lz);
+        if (mb >= bottomY) {
+            int y = Math.max(bottomY, mb - 1);
+            for (int step = 0; step < 24 && y >= bottomY; step++) {
+                mutablePos.set(wx, y, wz);
+                FluidState fs = chunk.getFluidState(mutablePos);
+                if (fs.isIn(FluidTags.WATER)) {
+                    topY = (float) y + fs.getHeight();
+                    botY = (float) bottomY;
+                    break;
+                }
+                BlockState bs = chunk.getBlockState(mutablePos);
+                if (bs.isAir() || bs.isIn(BlockTags.LEAVES) || bs.isIn(BlockTags.LOGS) || !bs.isOpaque()) {
+                    y--;
+                } else {
+                    break;
+                }
+            }
+            if (topY < -500.0f && mb >= seaLevel) {
+                mutablePos.set(wx, seaLevel - 1, wz);
+                FluidState fsSea = chunk.getFluidState(mutablePos);
+                if (fsSea.isIn(FluidTags.WATER)) {
+                    topY = (float) (seaLevel - 1) + fsSea.getHeight();
+                    botY = (float) bottomY;
+                }
+            }
+        }
+        outArr[outIdx]     = topY;
+        outArr[outIdx + 1] = botY;
+    }
+
     private void updateWaterMapIfNeeded(ClientWorld world, float camX, float camZ) {
         if (world == null) return;
         long now = System.nanoTime();
-        float snapX = (float) Math.floor(camX);
-        float snapZ = (float) Math.floor(camZ);
-        boolean worldChanged = (world != lastWmWorld);
-        if (!worldChanged && !Float.isNaN(wmCenterX)) {
+        int snapX = (int) Math.floor(camX);
+        int snapZ = (int) Math.floor(camZ);
+        boolean worldChanged = (world != lastWmWorld) || Float.isNaN(wmCenterX);
+        boolean moved = false;
+        if (!worldChanged) {
             float dx = snapX - wmCenterX;
             float dz = snapZ - wmCenterZ;
-            boolean timedOut = (now - lastWmUpdateNanos) > 15_000_000_000L;
-            if (!timedOut && (dx * dx + dz * dz < 144.0f)) return;
+            moved = (dx * dx + dz * dz >= 144.0f);
+        }
+        boolean retryUnloaded = !worldChanged && wmHadUnloaded && (now - lastWmUpdateNanos) > 250_000_000L;
+        boolean fullRefresh   = !worldChanged && (now - lastFullRefreshNanos) > 12_000_000_000L;
+        boolean localRefresh  = !worldChanged && !moved && !retryUnloaded && !fullRefresh
+            && (now - lastLocalRefreshNanos) > 500_000_000L;
+
+        if (!worldChanged && !moved && !retryUnloaded && !fullRefresh && !localRefresh) return;
+
+        int seaLevel = world.getSeaLevel();
+        int bottomY  = world.getBottomY();
+
+        // Fast 500ms local 29x29 refresh around the player so placed/broken water updates immediately
+        if (localRefresh) {
+            lastLocalRefreshNanos = now;
+            int cxIdx = snapX - wmStartX;
+            int czIdx = snapZ - wmStartZ;
+            int x0 = Math.max(0, cxIdx - LOCAL_REFRESH_RAD);
+            int z0 = Math.max(0, czIdx - LOCAL_REFRESH_RAD);
+            int x1 = Math.min(WM_RES - 1, cxIdx + LOCAL_REFRESH_RAD);
+            int z1 = Math.min(WM_RES - 1, czIdx + LOCAL_REFRESH_RAD);
+            int rw = x1 - x0 + 1;
+            int rh = z1 - z0 + 1;
+            if (rw <= 0 || rh <= 0) return;
+
+            localWaterBuf.clear();
+            int cachedCx = Integer.MIN_VALUE, cachedCz = Integer.MIN_VALUE;
+            WorldChunk cachedChunk = null;
+            for (int iz = z0; iz <= z1; iz++) {
+                int wz = wmStartZ + iz;
+                int cz = wz >> 4;
+                int rowOff = iz * WM_RES;
+                for (int ix = x0; ix <= x1; ix++) {
+                    int wx = wmStartX + ix;
+                    int cx = wx >> 4;
+                    if (cx != cachedCx || cz != cachedCz) {
+                        cachedCx = cx; cachedCz = cz;
+                        cachedChunk = world.isChunkLoaded(cx, cz) ? world.getChunk(cx, cz) : null;
+                    }
+                    int dst = (rowOff + ix) * 2;
+                    if (cachedChunk != null) {
+                        sampleWaterColumn(cachedChunk, wx, wz, seaLevel, bottomY, wmCache, dst);
+                    } else {
+                        wmCache[dst] = UNLOADED_SENTINEL;
+                        wmCache[dst + 1] = UNLOADED_SENTINEL;
+                    }
+                    localWaterBuf.put(wmCache[dst]).put(wmCache[dst + 1]);
+                }
+            }
+            localWaterBuf.flip();
+
+            int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+            GL13.glActiveTexture(GL13.GL_TEXTURE9);
+            int prevTex9 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            try {
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, waterMapTex);
+                try (GlUnpackGuard ignored = new GlUnpackGuard(4)) {
+                    GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, x0, z0, rw, rh, GL30.GL_RG, GL11.GL_FLOAT, localWaterBuf);
+                }
+            } finally {
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex9);
+                GL13.glActiveTexture(prevActive);
+            }
+            return;
         }
 
-        lastWmWorld = world;
-        wmCenterX = snapX;
-        wmCenterZ = snapZ;
-        lastWmUpdateNanos = now;
-
-        waterMapBuf.clear();
         int half = WM_RES / 2;
-        int startX = (int) snapX - half;
-        int startZ = (int) snapZ - half;
-        int seaLevel = world.getSeaLevel();
-        int bottomY = world.getBottomY();
+        int newStartX = (moved || worldChanged || fullRefresh) ? (snapX - half) : wmStartX;
+        int newStartZ = (moved || worldChanged || fullRefresh) ? (snapZ - half) : wmStartZ;
 
-        int cachedCx = Integer.MIN_VALUE;
-        int cachedCz = Integer.MIN_VALUE;
-        WorldChunk cachedChunk = null;
-
-        for (int iz = 0; iz < WM_RES; iz++) {
-            int wz = startZ + iz;
-            int cz = wz >> 4;
-            int lz = wz & 15;
-            for (int ix = 0; ix < WM_RES; ix++) {
-                int wx = startX + ix;
-                int cx = wx >> 4;
-                if (cx != cachedCx || cz != cachedCz) {
-                    cachedCx = cx;
-                    cachedCz = cz;
-                    cachedChunk = world.isChunkLoaded(cx, cz) ? world.getChunk(cx, cz) : null;
-                }
-
-                float topY = -1000.0f;
-                float botY = -1000.0f;
-                if (cachedChunk != null) {
-                    int lx = wx & 15;
-                    // MOTION_BLOCKING is synced to client chunks (unlike MOTION_BLOCKING_NO_LEAVES / OCEAN_FLOOR!)
-                    int mb = cachedChunk.sampleHeightmap(Heightmap.Type.MOTION_BLOCKING, lx, lz);
-                    if (mb >= bottomY) {
-                        int y = mb;
-                        for (int step = 0; step < 18 && y >= bottomY; step++) {
-                            mutablePos.set(wx, y, wz);
-                            FluidState fs = cachedChunk.getFluidState(mutablePos);
-                            if (fs.isIn(FluidTags.WATER)) {
-                                topY = (float) y + fs.getHeight();
-                                botY = (float) bottomY;
-                                break;
-                            }
-                            net.minecraft.block.BlockState bs = cachedChunk.getBlockState(mutablePos);
-                            if (bs.isAir() || bs.isIn(net.minecraft.registry.tag.BlockTags.LEAVES) || bs.isIn(net.minecraft.registry.tag.BlockTags.LOGS) || !bs.isOpaque()) {
-                                y--;
-                            } else {
-                                break;
-                            }
-                        }
-                        if (topY < -500.0f && mb >= seaLevel) {
-                            mutablePos.set(wx, seaLevel - 1, wz);
-                            FluidState fsSea = cachedChunk.getFluidState(mutablePos);
-                            if (fsSea.isIn(FluidTags.WATER)) {
-                                topY = (float) (seaLevel - 1) + fsSea.getHeight();
-                                botY = (float) bottomY;
-                            }
+        boolean canShift = !worldChanged && !fullRefresh && wmStartX != Integer.MIN_VALUE;
+        if (canShift) {
+            int shiftX = newStartX - wmStartX;
+            int shiftZ = newStartZ - wmStartZ;
+            if (Math.abs(shiftX) >= WM_RES || Math.abs(shiftZ) >= WM_RES) {
+                canShift = false;
+            } else if (shiftX != 0 || shiftZ != 0) {
+                for (int iz = 0; iz < WM_RES; iz++) {
+                    int oz = iz + shiftZ;
+                    int dstRow = iz * WM_RES * 2;
+                    if (oz < 0 || oz >= WM_RES) {
+                        for (int ix = 0; ix < WM_RES * 2; ix++) wmScratch[dstRow + ix] = UNLOADED_SENTINEL;
+                        continue;
+                    }
+                    int srcRow = oz * WM_RES * 2;
+                    for (int ix = 0; ix < WM_RES; ix++) {
+                        int ox = ix + shiftX;
+                        int d = dstRow + ix * 2;
+                        if (ox < 0 || ox >= WM_RES) {
+                            wmScratch[d] = UNLOADED_SENTINEL;
+                            wmScratch[d + 1] = UNLOADED_SENTINEL;
+                        } else {
+                            int s = srcRow + ox * 2;
+                            wmScratch[d] = wmCache[s];
+                            wmScratch[d + 1] = wmCache[s + 1];
                         }
                     }
                 }
-                waterMapBuf.put(topY);
-                waterMapBuf.put(botY);
+                System.arraycopy(wmScratch, 0, wmCache, 0, wmCache.length);
             }
         }
+
+        lastWmWorld = world;
+        wmStartX = newStartX;
+        wmStartZ = newStartZ;
+        wmCenterX = (float) (newStartX + half);
+        wmCenterZ = (float) (newStartZ + half);
+        lastWmUpdateNanos = now;
+        lastLocalRefreshNanos = now;
+        if (worldChanged || fullRefresh) lastFullRefreshNanos = now;
+
+        boolean hadUnloaded = false;
+        int cachedCx = Integer.MIN_VALUE, cachedCz = Integer.MIN_VALUE;
+        WorldChunk cachedChunk = null;
+
+        for (int iz = 0; iz < WM_RES; iz++) {
+            int wz = newStartZ + iz;
+            int cz = wz >> 4;
+            int rowOff = iz * WM_RES;
+            for (int ix = 0; ix < WM_RES; ix++) {
+                int dst = (rowOff + ix) * 2;
+                if (canShift && wmCache[dst] > -1500.0f) continue; // Already loaded & valid
+
+                int wx = newStartX + ix;
+                int cx = wx >> 4;
+                if (cx != cachedCx || cz != cachedCz) {
+                    cachedCx = cx; cachedCz = cz;
+                    cachedChunk = world.isChunkLoaded(cx, cz) ? world.getChunk(cx, cz) : null;
+                }
+                if (cachedChunk != null) {
+                    sampleWaterColumn(cachedChunk, wx, wz, seaLevel, bottomY, wmCache, dst);
+                } else {
+                    wmCache[dst] = UNLOADED_SENTINEL;
+                    wmCache[dst + 1] = UNLOADED_SENTINEL;
+                    hadUnloaded = true;
+                }
+            }
+        }
+        wmHadUnloaded = hadUnloaded;
+
+        waterMapBuf.clear();
+        waterMapBuf.put(wmCache);
         waterMapBuf.flip();
 
         int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
@@ -350,7 +478,8 @@ public class OptimWaterPass {
 
     private void updateKelvinWakes(ClientWorld world, float camX, float camZ) {
         long now = System.nanoTime();
-        float dt = (lastWakeNanos == 0L) ? 0.016f : Math.min((now - lastWakeNanos) * 1e-9f, 0.12f);
+        boolean paused = (MinecraftClient.getInstance() != null && MinecraftClient.getInstance().isPaused());
+        float dt = (paused || lastWakeNanos == 0L) ? (paused ? 0.0f : 0.016f) : Math.min((now - lastWakeNanos) * 1e-9f, 0.12f);
         lastWakeNanos = now;
 
         for (int i = 0; i < MAX_TRAIL_WAKES; i++) {
@@ -369,11 +498,10 @@ public class OptimWaterPass {
         boolean emitTrail = trailEmitAccum >= 0.16f;
         if (emitTrail) trailEmitAccum = 0.0f;
 
-                for (Entity e : world.getEntities()) {
+        for (Entity e : world.getEntities()) {
             boolean isBoat = (e instanceof BoatEntity);
             boolean isPlayer = (e instanceof PlayerEntity);
             if (!isBoat && !e.isTouchingWater()) continue;
-            // Ignore underwater fish/squid/mobs; only entities actively breaking the water surface cast wakes
             if (!isBoat && !isPlayer && (e.isSubmergedInWater() || e.getHeight() < 0.85f)) continue;
 
             Vec3d pos = e.getPos();
@@ -382,7 +510,6 @@ public class OptimWaterPass {
             if (dx * dx + dz * dz > 48.0 * 48.0) continue;
 
             if (!isBoat) {
-                // Verify air sits within 1.1 blocks above entity feet (rejects deep diving swimmers & fish)
                 mutablePos.set((int) Math.floor(pos.x), (int) Math.floor(pos.y + 1.15), (int) Math.floor(pos.z));
                 if (!world.getFluidState(mutablePos).isEmpty()) continue;
             }
@@ -424,6 +551,7 @@ public class OptimWaterPass {
 
     public void captureOpaqueSnapshot(SkySpectrumController spectrum, Camera camera, boolean forceCapture) {
         opaqueCaptured = false;
+        opaqueColorLit = false;
         if (!forceCapture && spectrum.waterMode == 2 && spectrum.giMode == 0 && spectrum.wetMode == 2 && spectrum.hazeDensity <= 0.005f && spectrum.syncWorldTime) return;
         if (camera.getSubmersionType() == CameraSubmersionType.LAVA || camera.getSubmersionType() == CameraSubmersionType.POWDER_SNOW) return;
 
@@ -450,6 +578,27 @@ public class OptimWaterPass {
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
         opaqueCaptured = true;
+    }
+
+    /** Refreshes opaqueColorTex with post-GI / post-point-light / post-haze framebuffer so water SSR & beds match! */
+    public void captureLitOpaqueColor() {
+        if (!opaqueCaptured || opaqueFbo == 0) return;
+        int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
+        if (viewport[2] != snapW || viewport[3] != snapH) return;
+
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevDrawFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, opaqueFbo);
+        GL30.glBlitFramebuffer(
+            viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3],
+            0, 0, snapW, snapH,
+            GL11.GL_COLOR_BUFFER_BIT,
+            GL11.GL_NEAREST
+        );
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
+        opaqueColorLit = true;
     }
 
     public void renderWaterPass(
@@ -587,6 +736,7 @@ public class OptimWaterPass {
             waterShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 16.0f));
             waterShader.setUniform1i("uWaterMode", spectrum.waterMode);
             waterShader.setUniform1i("uCameraUnderwater", camera.getSubmersionType() == CameraSubmersionType.WATER ? 1 : 0);
+            waterShader.setUniform1i("uOpaqueAlreadyLit", opaqueColorLit ? 1 : 0);
 
             waterShader.setUniform2f("uShadowCenterXZ", terrainShadowPass.getShadowCenterX(), terrainShadowPass.getShadowCenterZ());
             waterShader.setUniform1f("uShadowSpan", terrainShadowPass.getShadowSpan());

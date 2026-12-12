@@ -33,26 +33,27 @@ import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * 5-Pass Hardware Early-Z Culled Deep-Space End Sky Engine:
- *   Pass 1: 4-strip 16K-wide starless Galactic Belt (GL_TEXTURE_2D_ARRAY) + vacuum sky
+ *   Pass 1: 4-strip 16K-wide starless Galactic Belt (GL_TEXTURE_2D_ARRAY, RGB8) + vacuum sky
  *   Pass 2: Universal manifest-driven Tier 2-4 starless deep-sky plates (CPU frustum-culled 6x6 tangent meshes)
  *   Pass 3: Tier 1 Near-Field Carina OB1 (Cosmic Cliffs, NGC 3293, Great Carina, Mystic Mountain, Eta Carinae)
  *   Pass 4: 211K+ real GPU Gaia DR3 & cluster stars (24-sector CPU frustum-culled, Screen blend)
- *   Pass 5: Deterministic Star-to-Star Deep-Space Comets (Keplerian parabolic flyby, CO+ ion tail,
- *           curved syndyne dust tail, C2 emerald coma â€” 100% persistent across relogs & reconnects)
+ *   Pass 5: Deterministic Star-to-Star Deep-Space Comets (parked behind ENABLE_COMETS = false)
+ *
+ * All CPU decoding (PNGs, 3D volumes, manifest plates, star sectors) runs asynchronously on a
+ * background thread at startup so entering the End portal is near-instant with ~78 MB less VRAM.
  */
 public class EndSkyPass {
-    private static final int CLIFFS_W = 192, CLIFFS_H = 128, CLIFFS_D = 128;
     private static final int CARINA_W = 192, CARINA_H = 128, CARINA_D = 192;
     private static final int NOISE_N  = 64;
     private static final int PLATE_GRID_N = 6;
 
-    // Comet apparition schedule (deterministic from worldSeed + world.getTime())
     private static final boolean ENABLE_COMETS     = false;
-    private static final long   COMET_EPOCH_TICKS = 8400L; // 7 real-world minutes per epoch
-    private static final double COMET_SPAWN_PROB  = 0.80;  // 80% of epochs spawn a comet (2.7..4.8 min each)
+    private static final long    COMET_EPOCH_TICKS = 8400L;
+    private static final double  COMET_SPAWN_PROB  = 0.80;
     private static final Vector3f HD92206_DIR = new Vector3f(-0.527f, 0.616f, -0.586f).normalize();
 
     private static final String[] MW_STRIP_FILES = {
@@ -73,11 +74,70 @@ public class EndSkyPass {
     };
 
     private static final float[][] VOL_BOUNDS = {
-        {   0.00f,   1.00f, -17.00f,  32.5f }, // Bit 0: Cascade 1 â€” Cosmic Cliffs + Gum 31 AABB
-        {  15.00f,   5.00f,  75.00f, 248.0f }, // Bit 1: Cascade 2 â€” Carina Complex AABB
-        {  69.52f, -23.82f, 147.73f,  19.0f }, // Bit 2: Micro-Vol â€” Mystic Mountain + Carina IR Wall
-        {   8.30f,  40.44f, 190.07f,   2.8f }  // Bit 3: Micro-Vol â€” True-scale Eta Carinae Homunculus
+        {   0.00f,   1.00f, -17.00f,  32.5f }, // Bit 0: Cascade 1 — Cosmic Cliffs + Gum 31 AABB
+        {  15.00f,   5.00f,  75.00f, 248.0f }, // Bit 1: Cascade 2 — Carina Complex AABB
+        {  69.52f, -23.82f, 147.73f,  19.0f }, // Bit 2: Micro-Vol — Mystic Mountain + Carina IR Wall
+        {   8.30f,  40.44f, 190.07f,   2.8f }  // Bit 3: Micro-Vol — True-scale Eta Carinae Homunculus
     };
+
+    private static final class DecodedImg {
+        final ByteBuffer pixels;
+        final int w, h, channels;
+        DecodedImg(ByteBuffer pixels, int w, int h, int channels) {
+            this.pixels = pixels; this.w = w; this.h = h; this.channels = channels;
+        }
+        void free() { if (pixels != null) STBImage.stbi_image_free(pixels); }
+    }
+
+    private static final class PreloadedPlateSpec {
+        final DecodedImg img;
+        final float dx, dy, dz, spanX, spanY, roll, gain, occlude;
+        PreloadedPlateSpec(DecodedImg img, float dx, float dy, float dz, float spanX, float spanY, float roll, float gain, float occlude) {
+            this.img = img; this.dx = dx; this.dy = dy; this.dz = dz;
+            this.spanX = spanX; this.spanY = spanY; this.roll = roll; this.gain = gain; this.occlude = occlude;
+        }
+    }
+
+    private static final class PreloadedEndData {
+        ByteBuffer noiseVol;
+        ByteBuffer carinaVol;
+        DecodedImg cliffsWide, cliffsCore, carinaDetail, mysticWide, mysticDetail, gemDetail, homunculusDetail, milkyWay;
+        DecodedImg[] mwStrips;
+        final List<PreloadedPlateSpec> plates = new ArrayList<>();
+
+        FloatBuffer starVerts;
+        int starCount;
+        float[] anchorDirs = new float[0];
+        int anchorCount = 0;
+        final int[] secFirst = new int[NUM_SECTORS];
+        final int[] secCount = new int[NUM_SECTORS];
+        final float[] secCx = new float[NUM_SECTORS];
+        final float[] secCy = new float[NUM_SECTORS];
+        final float[] secCz = new float[NUM_SECTORS];
+        final float[] secRad = new float[NUM_SECTORS];
+
+        void freeAll() {
+            if (noiseVol != null) { MemoryUtil.memFree(noiseVol); noiseVol = null; }
+            if (carinaVol != null) { MemoryUtil.memFree(carinaVol); carinaVol = null; }
+            if (cliffsWide != null) { cliffsWide.free(); cliffsWide = null; }
+            if (cliffsCore != null) { cliffsCore.free(); cliffsCore = null; }
+            if (carinaDetail != null) { carinaDetail.free(); carinaDetail = null; }
+            if (mysticWide != null) { mysticWide.free(); mysticWide = null; }
+            if (mysticDetail != null) { mysticDetail.free(); mysticDetail = null; }
+            if (gemDetail != null) { gemDetail.free(); gemDetail = null; }
+            if (homunculusDetail != null) { homunculusDetail.free(); homunculusDetail = null; }
+            if (milkyWay != null) { milkyWay.free(); milkyWay = null; }
+            if (mwStrips != null) {
+                for (int i = 0; i < mwStrips.length; i++) {
+                    if (mwStrips[i] != null) { mwStrips[i].free(); mwStrips[i] = null; }
+                }
+                mwStrips = null;
+            }
+            for (PreloadedPlateSpec p : plates) { if (p.img != null) p.img.free(); }
+            plates.clear();
+            if (starVerts != null) { MemoryUtil.memFree(starVerts); starVerts = null; }
+        }
+    }
 
     private static final class ManifestPlate {
         final int texId;
@@ -150,12 +210,10 @@ public class EndSkyPass {
     private SkyShaderProgram starShader;
     private SkyShaderProgram cometShader;
 
-    private int emptyVao = 0;
     private int plateVao = 0;
     private int plateVbo = 0;
     private int plateVertCount = 0;
 
-    private int volCliffsTex = 0;
     private int volCarinaTex = 0;
     private int volNoiseTex = 0;
 
@@ -171,7 +229,9 @@ public class EndSkyPass {
 
     private final List<ManifestPlate> manifestPlates = new ArrayList<>();
 
-    // Real Gaia DR3 background star anchor pool for star-to-star comet trajectories
+    private volatile PreloadedEndData preloadedData = null;
+    private CompletableFuture<Void> preloadFuture = null;
+
     private float[] cometAnchorDirs = new float[0];
     private int     cometAnchorCount = 0;
     private final CometState activeComet = new CometState();
@@ -196,6 +256,219 @@ public class EndSkyPass {
     private final float[] planeNy = new float[5];
     private final float[] planeNz = new float[5];
     private final int[] viewportBuf = new int[4];
+
+    public synchronized void preloadAsync() {
+        if (volNoiseTex != 0 || preloadFuture != null || preloadedData != null) return;
+        preloadFuture = CompletableFuture.runAsync(() -> {
+            long t0 = System.nanoTime();
+            PreloadedEndData d = decodeAllCpuAssets();
+            preloadedData = d;
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            System.out.println("[OptimShader] Async-preloaded End sky CPU assets in " + ms + "ms");
+        }, r -> {
+            Thread t = new Thread(r, "OptimShader-EndSkyPreload");
+            t.setDaemon(true);
+            t.setPriority(Thread.NORM_PRIORITY - 1);
+            return t;
+        });
+    }
+
+    private static DecodedImg decodePng(String path, int desiredChannels) {
+        ByteBuffer raw = null;
+        try (InputStream is = EndSkyPass.class.getResourceAsStream(path)) {
+            if (is == null) return null;
+            byte[] bytes = is.readAllBytes();
+            raw = MemoryUtil.memAlloc(bytes.length);
+            raw.put(bytes).flip();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                IntBuffer w = stack.mallocInt(1), h = stack.mallocInt(1), c = stack.mallocInt(1);
+                STBImage.stbi_set_flip_vertically_on_load(false);
+                ByteBuffer px = STBImage.stbi_load_from_memory(raw, w, h, c, desiredChannels);
+                if (px == null) return null;
+                return new DecodedImg(px, w.get(0), h.get(0), desiredChannels);
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (raw != null) MemoryUtil.memFree(raw);
+        }
+    }
+
+    private static ByteBuffer readVolumeRaw(String path, int expectedW, int expectedH, int expectedD) {
+        long expectedBytes = (long) expectedW * expectedH * expectedD * 4L;
+        try (InputStream is = EndSkyPass.class.getResourceAsStream(path)) {
+            if (is != null) {
+                byte[] bytes = is.readAllBytes();
+                if (bytes.length == expectedBytes) {
+                    ByteBuffer buf = MemoryUtil.memAlloc(bytes.length);
+                    buf.put(bytes).flip();
+                    return buf;
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static PreloadedEndData decodeAllCpuAssets() {
+        PreloadedEndData d = new PreloadedEndData();
+        d.noiseVol = buildMicroNoiseBuffer(NOISE_N);
+        d.carinaVol = readVolumeRaw("/assets/optimshader/textures/end/carina_complex_3d.raw", CARINA_W, CARINA_H, CARINA_D);
+
+        d.cliffsWide       = decodePng("/assets/optimshader/textures/end/cosmic_cliffs_wide_detail.png", 4);
+        d.cliffsCore       = decodePng("/assets/optimshader/textures/end/cosmic_cliffs_detail.png", 3);
+        d.carinaDetail     = decodePng("/assets/optimshader/textures/end/carina_detail.png", 4);
+        d.mysticWide       = decodePng("/assets/optimshader/textures/end/mystic_wide_detail.png", 4);
+        d.mysticDetail     = decodePng("/assets/optimshader/textures/end/mystic_detail.png", 4);
+        d.gemDetail        = decodePng("/assets/optimshader/textures/end/gem_cluster_detail.png", 4);
+        d.homunculusDetail = decodePng("/assets/optimshader/textures/end/homunculus_detail.png", 4);
+        d.milkyWay         = decodePng("/assets/optimshader/textures/end/milkyway_starless_4k.png", 3);
+
+        DecodedImg[] strips = new DecodedImg[MW_STRIP_FILES.length];
+        boolean stripsOk = true;
+        for (int i = 0; i < MW_STRIP_FILES.length; i++) {
+            strips[i] = decodePng(MW_STRIP_FILES[i], 3);
+            if (strips[i] == null || (i > 0 && (strips[i].w != strips[0].w || strips[i].h != strips[0].h))) {
+                stripsOk = false;
+                break;
+            }
+        }
+        if (stripsOk) {
+            d.mwStrips = strips;
+        } else {
+            for (DecodedImg s : strips) { if (s != null) s.free(); }
+        }
+
+        decodeManifestPlates("/assets/optimshader/textures/end/end_sky_manifest.json", d.plates);
+        decodeStarsToBuffer(d);
+        return d;
+    }
+
+    private static void decodeManifestPlates(String manifestPath, List<PreloadedPlateSpec> out) {
+        try (InputStream is = EndSkyPass.class.getResourceAsStream(manifestPath)) {
+            if (is == null) return;
+            String jsonText = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            JsonElement root = JsonParser.parseString(jsonText);
+            JsonArray arr = null;
+            if (root.isJsonArray()) {
+                arr = root.getAsJsonArray();
+            } else if (root.isJsonObject()) {
+                JsonObject ro = root.getAsJsonObject();
+                for (String key : new String[]{"plates", "objects", "entries", "items"}) {
+                    if (ro.has(key) && ro.get(key).isJsonArray()) { arr = ro.get(key).getAsJsonArray(); break; }
+                }
+            }
+            if (arr == null) return;
+
+            for (JsonElement el : arr) {
+                if (!el.isJsonObject()) continue;
+                JsonObject o = el.getAsJsonObject();
+                String rawFile = getJsonString(o, "file", "filename", "texture", "path");
+                if (rawFile == null || rawFile.isEmpty()) continue;
+                String baseName = rawFile.substring(Math.max(rawFile.lastIndexOf('/'), rawFile.lastIndexOf('\\')) + 1);
+
+                float dx = getJsonFloat(o, 0f, "dx");
+                float dy = getJsonFloat(o, 0f, "dy");
+                float dz = getJsonFloat(o, -1f, "dz");
+                float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+                if (len < 1e-5f) continue;
+                dx /= len; dy /= len; dz /= len;
+
+                float spanX = getJsonFloat(o, 2.0f, "spanXDeg", "span_x_deg", "widthDeg");
+                float spanY = getJsonFloat(o, spanX, "spanYDeg", "span_y_deg", "heightDeg");
+                float roll  = getJsonFloat(o, 0f, "rollDeg", "roll_deg", "roll");
+                float gain  = getJsonFloat(o, 1.0f, "gain", "brightness");
+                float occl  = getJsonFloat(o, 0.72f, "occlude", "occlusion");
+
+                DecodedImg img = decodePng("/assets/optimshader/textures/end/" + baseName, 4);
+                if (img != null) {
+                    out.add(new PreloadedPlateSpec(img, dx, dy, dz, spanX, spanY, roll, gain, occl));
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[OptimShader] Failed loading manifest " + manifestPath + ": " + e.getMessage());
+        }
+    }
+
+    private static void decodeStarsToBuffer(PreloadedEndData out) {
+        List<float[]> rows = loadBinaryStars("/assets/optimshader/textures/end/end_stars.bin");
+        if (rows == null || rows.isEmpty()) rows = loadCsvStars("/assets/optimshader/textures/end/end_gaia_stars.csv");
+        if (rows == null || rows.isEmpty()) return;
+
+        List<float[]> anchorCandidates = new ArrayList<>(1024);
+        for (float[] s : rows) {
+            if (s[7] < 0.5f && s[6] >= 0.20f && s[6] <= 0.46f && s[1] > -0.22f) {
+                anchorCandidates.add(s);
+            }
+        }
+        int anchorCap = Math.min(anchorCandidates.size(), 1024);
+        if (anchorCap > 0) {
+            out.anchorDirs = new float[anchorCap * 3];
+            out.anchorCount = anchorCap;
+            int step = Math.max(1, anchorCandidates.size() / anchorCap);
+            for (int i = 0; i < anchorCap; i++) {
+                float[] s = anchorCandidates.get((i * step) % anchorCandidates.size());
+                out.anchorDirs[i * 3]     = s[0];
+                out.anchorDirs[i * 3 + 1] = s[1];
+                out.anchorDirs[i * 3 + 2] = s[2];
+            }
+        }
+
+        List<float[]> keptSpikes = new ArrayList<>(24);
+        final float minSpikeDot = 0.99905f;
+        for (float[] s : rows) {
+            if (s[7] > 0.5f) {
+                boolean tooClose = false;
+                for (float[] k : keptSpikes) {
+                    if (s[0] * k[0] + s[1] * k[1] + s[2] * k[2] > minSpikeDot) { tooClose = true; break; }
+                }
+                if (tooClose) s[7] = 0.0f;
+                else keptSpikes.add(s);
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        List<float[]>[] buckets = new ArrayList[NUM_SECTORS];
+        for (int i = 0; i < NUM_SECTORS; i++) buckets[i] = new ArrayList<>();
+        for (float[] s : rows) buckets[directionToSector(s[0], s[1], s[2])].add(s);
+
+        final int floatsPerVert = 10;
+        FloatBuffer data = MemoryUtil.memAllocFloat(rows.size() * 6 * floatsPerVert);
+        int cursorVert = 0;
+        for (int sec = 0; sec < NUM_SECTORS; sec++) {
+            List<float[]> list = buckets[sec];
+            out.secFirst[sec] = cursorVert;
+            out.secCount[sec] = list.size() * 6;
+            if (list.isEmpty()) { out.secRad[sec] = 0f; continue; }
+            float sx = 0f, sy = 0f, sz = 0f;
+            for (float[] s : list) {
+                sx += s[0]; sy += s[1]; sz += s[2];
+                for (int c = 0; c < 6; c++) {
+                    data.put(s[0]).put(s[1]).put(s[2]);
+                    data.put(s[3]).put(s[4]).put(s[5]);
+                    data.put(QUAD_CORNERS[c * 2]).put(QUAD_CORNERS[c * 2 + 1]);
+                    data.put(s[6]).put(s[7]);
+                }
+            }
+            cursorVert += list.size() * 6;
+            float len = (float) Math.sqrt(sx * sx + sy * sy + sz * sz);
+            if (len < 1e-5f) {
+                out.secCx[sec] = 0f; out.secCy[sec] = 0f; out.secCz[sec] = -1f; out.secRad[sec] = 2f;
+            } else {
+                float cx = sx / len, cy = sy / len, cz = sz / len;
+                out.secCx[sec] = cx; out.secCy[sec] = cy; out.secCz[sec] = cz;
+                float maxD2 = 0f;
+                for (float[] s : list) {
+                    float dx = s[0] - cx, dy = s[1] - cy, dz = s[2] - cz;
+                    float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 > maxD2) maxD2 = d2;
+                }
+                out.secRad[sec] = (float) Math.sqrt(maxD2);
+            }
+        }
+        data.flip();
+        out.starVerts = data;
+        out.starCount = rows.size();
+    }
 
     public void ensureInit() {
         if (bgShader == null) {
@@ -228,52 +501,72 @@ public class EndSkyPass {
                 "/assets/optimshader/shaders/end_comet.fsh"
             );
         }
-        if (emptyVao == 0) {
-            emptyVao = GL30.glGenVertexArrays();
-        }
         if (plateVao == 0) {
             createPlateGridMesh(PLATE_GRID_N);
         }
         if (volNoiseTex == 0) {
+            CompletableFuture<Void> pf;
+            synchronized (this) {
+                pf = preloadFuture;
+                preloadFuture = null;
+            }
+            if (pf != null) {
+                try { pf.join(); } catch (Exception ignored) {}
+            }
+            PreloadedEndData data = preloadedData;
+            preloadedData = null;
+            if (data == null) {
+                data = decodeAllCpuAssets();
+            }
+
             int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
             GL13.glActiveTexture(GL13.GL_TEXTURE12);
             int prev3D  = GL11.glGetInteger(GL12.GL_TEXTURE_BINDING_3D);
             int prev2D  = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             int prevArr = GL11.glGetInteger(GL30.GL_TEXTURE_BINDING_2D_ARRAY);
             try {
-                volNoiseTex  = createMicroNoiseVolume3D(NOISE_N);
-                volCliffsTex = loadOrFallbackVolume3D("/assets/optimshader/textures/end/cosmic_cliffs_3d.raw", CLIFFS_W, CLIFFS_H, CLIFFS_D);
-                volCarinaTex = loadOrFallbackVolume3D("/assets/optimshader/textures/end/carina_complex_3d.raw", CARINA_W, CARINA_H, CARINA_D);
+                long tUp = System.nanoTime();
+                volNoiseTex = uploadVolume3D(data.noiseVol, NOISE_N, NOISE_N, NOISE_N, GL11.GL_REPEAT);
+                if (data.carinaVol != null) {
+                    volCarinaTex = uploadVolume3D(data.carinaVol, CARINA_W, CARINA_H, CARINA_D, GL12.GL_CLAMP_TO_EDGE);
+                } else {
+                    ByteBuffer fb = MemoryUtil.memAlloc(4);
+                    try { fb.put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 0).flip(); volCarinaTex = uploadVolume3D(fb, 1, 1, 1, GL12.GL_CLAMP_TO_EDGE); }
+                    finally { MemoryUtil.memFree(fb); }
+                }
 
-                int wideTex = tryLoadTexture2D("/assets/optimshader/textures/end/cosmic_cliffs_wide_detail.png", false);
-                if (wideTex != 0) { cliffsWideTex = wideTex; hasCliffsWide = true; } else { cliffsWideTex = createEmpty2D(); }
+                if (data.cliffsWide != null)       { cliffsWideTex       = uploadTexture2D(data.cliffsWide, false);       hasCliffsWide = true; }       else { cliffsWideTex = createEmpty2D(); }
+                if (data.cliffsCore != null)       { cliffsCoreTex       = uploadTexture2D(data.cliffsCore, false);       hasCliffsCore = true; }       else { cliffsCoreTex = createEmpty2D(); }
+                if (data.carinaDetail != null)     { carinaDetailTex     = uploadTexture2D(data.carinaDetail, false);     hasCarinaDetail = true; }     else { carinaDetailTex = createEmpty2D(); }
+                if (data.mysticWide != null)       { mysticWideTex       = uploadTexture2D(data.mysticWide, false);       hasMysticWide = true; }       else { mysticWideTex = createEmpty2D(); }
+                if (data.mysticDetail != null)     { mysticDetailTex     = uploadTexture2D(data.mysticDetail, false);     hasMysticDetail = true; }     else { mysticDetailTex = createEmpty2D(); }
+                if (data.gemDetail != null)        { gemDetailTex        = uploadTexture2D(data.gemDetail, false);        hasGemDetail = true; }        else { gemDetailTex = createEmpty2D(); }
+                if (data.homunculusDetail != null) { homunculusDetailTex = uploadTexture2D(data.homunculusDetail, false); hasHomunculusDetail = true; } else { homunculusDetailTex = createEmpty2D(); }
+                if (data.milkyWay != null)         { milkyWayTex         = uploadTexture2D(data.milkyWay, true);          hasMilkyWayTex = true; }      else { milkyWayTex = createEmpty2D(); }
 
-                int coreTex = tryLoadTexture2D("/assets/optimshader/textures/end/cosmic_cliffs_detail.png", false);
-                if (coreTex != 0) { cliffsCoreTex = coreTex; hasCliffsCore = true; } else { cliffsCoreTex = createEmpty2D(); }
+                if (data.mwStrips != null) {
+                    mwBeltArrayTex = uploadMwBeltArray(data.mwStrips);
+                    hasMwBelt = (mwBeltArrayTex != 0);
+                }
+                if (!hasMwBelt) { mwBeltArrayTex = createEmpty2DArray(); }
 
-                int carTex = tryLoadTexture2D("/assets/optimshader/textures/end/carina_detail.png", false);
-                if (carTex != 0) { carinaDetailTex = carTex; hasCarinaDetail = true; } else { carinaDetailTex = createEmpty2D(); }
+                for (PreloadedPlateSpec p : data.plates) {
+                    int tex = uploadTexture2D(p.img, false);
+                    if (tex != 0) {
+                        manifestPlates.add(new ManifestPlate(tex, p.dx, p.dy, p.dz, p.spanX, p.spanY, p.roll, p.gain, p.occlude));
+                    }
+                }
 
-                int mysWide = tryLoadTexture2D("/assets/optimshader/textures/end/mystic_wide_detail.png", false);
-                if (mysWide != 0) { mysticWideTex = mysWide; hasMysticWide = true; } else { mysticWideTex = createEmpty2D(); }
+                if (data.starVerts != null && !starsLoaded) {
+                    starsLoaded = true;
+                    uploadStarVbo(data);
+                }
 
-                int mysTex = tryLoadTexture2D("/assets/optimshader/textures/end/mystic_detail.png", false);
-                if (mysTex != 0) { mysticDetailTex = mysTex; hasMysticDetail = true; } else { mysticDetailTex = createEmpty2D(); }
-
-                int gemTex = tryLoadTexture2D("/assets/optimshader/textures/end/gem_cluster_detail.png", false);
-                if (gemTex != 0) { gemDetailTex = gemTex; hasGemDetail = true; } else { gemDetailTex = createEmpty2D(); }
-
-                int homTex = tryLoadTexture2D("/assets/optimshader/textures/end/homunculus_detail.png", false);
-                if (homTex != 0) { homunculusDetailTex = homTex; hasHomunculusDetail = true; } else { homunculusDetailTex = createEmpty2D(); }
-
-                int mwTex = tryLoadTexture2D("/assets/optimshader/textures/end/milkyway_starless_4k.png", true);
-                if (mwTex != 0) { milkyWayTex = mwTex; hasMilkyWayTex = true; } else { milkyWayTex = createEmpty2D(); }
-
-                int beltArr = tryLoadMwBeltArray(MW_STRIP_FILES);
-                if (beltArr != 0) { mwBeltArrayTex = beltArr; hasMwBelt = true; } else { mwBeltArrayTex = createEmpty2DArray(); }
-
-                loadManifestPlates("/assets/optimshader/textures/end/end_sky_manifest.json");
+                long upMs = (System.nanoTime() - tUp) / 1_000_000L;
+                System.out.println("[OptimShader] Uploaded End sky GPU assets (" + manifestPlates.size()
+                    + " plates, " + data.starCount + " stars, RGB8 Galactic Belt) in " + upMs + "ms");
             } finally {
+                data.freeAll();
                 GL11.glBindTexture(GL12.GL_TEXTURE_3D, prev3D);
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D);
                 GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, prevArr);
@@ -281,14 +574,75 @@ public class EndSkyPass {
                 RenderSystem.activeTexture(GL13.GL_TEXTURE0);
             }
         }
-        if (!starsLoaded) {
-            starsLoaded = true;
-            loadPartitionedStarVbo();
+    }
+
+    private static int uploadTexture2D(DecodedImg img, boolean repeatHorizontal) {
+        if (img == null || img.pixels == null) return 0;
+        int tex = GL11.glGenTextures();
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, repeatHorizontal ? GL11.GL_REPEAT : GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR_MIPMAP_LINEAR);
+        int intFmt = (img.channels == 3) ? GL11.GL_RGB8 : GL11.GL_RGBA8;
+        int pixFmt = (img.channels == 3) ? GL11.GL_RGB  : GL11.GL_RGBA;
+        try (GlUnpackGuard ignored = new GlUnpackGuard(1)) {
+            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, intFmt, img.w, img.h, 0, pixFmt, GL11.GL_UNSIGNED_BYTE, img.pixels);
+        }
+        GL30.glGenerateMipmap(GL11.GL_TEXTURE_2D);
+        return tex;
+    }
+
+    private static int uploadMwBeltArray(DecodedImg[] strips) {
+        int w0 = strips[0].w, h0 = strips[0].h;
+        int tex = GL11.glGenTextures();
+        GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, tex);
+        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR_MIPMAP_LINEAR);
+        try (GlUnpackGuard ignored = new GlUnpackGuard(1)) {
+            GL12.glTexImage3D(GL30.GL_TEXTURE_2D_ARRAY, 0, GL11.GL_RGB8, w0, h0, strips.length, 0, GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
+            for (int layer = 0; layer < strips.length; layer++) {
+                GL12.glTexSubImage3D(GL30.GL_TEXTURE_2D_ARRAY, 0, 0, 0, layer, w0, h0, 1, GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, strips[layer].pixels);
+            }
+        }
+        GL30.glGenerateMipmap(GL30.GL_TEXTURE_2D_ARRAY);
+        return tex;
+    }
+
+    private void uploadStarVbo(PreloadedEndData data) {
+        cometAnchorDirs = data.anchorDirs;
+        cometAnchorCount = data.anchorCount;
+        System.arraycopy(data.secFirst, 0, sectorFirstVertex, 0, NUM_SECTORS);
+        System.arraycopy(data.secCount, 0, sectorVertexCount, 0, NUM_SECTORS);
+        System.arraycopy(data.secCx,    0, sectorCenterX,     0, NUM_SECTORS);
+        System.arraycopy(data.secCy,    0, sectorCenterY,     0, NUM_SECTORS);
+        System.arraycopy(data.secCz,    0, sectorCenterZ,     0, NUM_SECTORS);
+        System.arraycopy(data.secRad,   0, sectorRadius,      0, NUM_SECTORS);
+
+        final int floatsPerVert = 10;
+        int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
+        int prevVbo = GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
+        try {
+            starVao = GL30.glGenVertexArrays();
+            starVbo = GL15.glGenBuffers();
+            GL30.glBindVertexArray(starVao);
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, starVbo);
+            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, data.starVerts, GL15.GL_STATIC_DRAW);
+            int stride = floatsPerVert * Float.BYTES;
+            GL20.glEnableVertexAttribArray(0); GL20.glVertexAttribPointer(0, 3, GL11.GL_FLOAT, false, stride, 0L);
+            GL20.glEnableVertexAttribArray(1); GL20.glVertexAttribPointer(1, 3, GL11.GL_FLOAT, false, stride, 3L * Float.BYTES);
+            GL20.glEnableVertexAttribArray(2); GL20.glVertexAttribPointer(2, 2, GL11.GL_FLOAT, false, stride, 6L * Float.BYTES);
+            GL20.glEnableVertexAttribArray(3); GL20.glVertexAttribPointer(3, 2, GL11.GL_FLOAT, false, stride, 8L * Float.BYTES);
+        } finally {
+            GL30.glBindVertexArray(prevVao);
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, prevVbo);
         }
     }
 
     // ========================================================================
-    // Deterministic Star-to-Star Keplerian Deep-Space Comet Physics
+    // Deterministic Star-to-Star Keplerian Deep-Space Comet Physics (Parked)
     // ========================================================================
     private static long mix64(long z) {
         z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
@@ -305,7 +659,6 @@ public class EndSkyPass {
         return t * t * (3.0 - 2.0 * t);
     }
 
-    // Closed-form analytic Barker's equation solver for parabolic Keplerian orbits: D^3 + 3D = 3M
     private static double solveBarker(double m) {
         double half3M = 1.5 * m;
         double root = Math.sqrt(1.0 + half3M * half3M);
@@ -318,7 +671,6 @@ public class EndSkyPass {
             out.set(cometAnchorDirs[i], cometAnchorDirs[i + 1], cometAnchorDirs[i + 2]);
             return;
         }
-        // Fallback deterministic unit sphere point if star file absent
         double u = rand01(idx * 0x9E3779B97F4A7C15L) * 2.0 - 1.0;
         double a = rand01(idx * 0x9E3779B97F4A7C15L + 17L) * Math.PI * 2.0;
         double r = Math.sqrt(Math.max(0.0, 1.0 - u * u));
@@ -347,7 +699,6 @@ public class EndSkyPass {
     }
 
     private static String formatCompass(Vector3f d) {
-        // Minecraft world coords: -Z = N, +X = E, +Z = S, -X = W
         double az = Math.toDegrees(Math.atan2(d.x, -d.z));
         if (az < 0.0) az += 360.0;
         double el = Math.toDegrees(Math.asin(Math.max(-1.0, Math.min(1.0, d.y))));
@@ -361,13 +712,11 @@ public class EndSkyPass {
         if (rand01(h + 1L) > COMET_SPAWN_PROB) return false;
 
         double startOffset = 200.0 + rand01(h + 2L) * 2400.0;
-        double duration    = 3200.0 + rand01(h + 3L) * 2600.0; // 2.7..4.8 min random transit speed
+        double duration    = 3200.0 + rand01(h + 3L) * 2600.0;
         double startTick   = (double) epoch * (double) COMET_EPOCH_TICKS + startOffset;
         double endTick     = startTick + duration;
-
         if (worldTicks < startTick || worldTicks > endTick) return false;
 
-        // Deterministic star-to-star anchor selection from real Gaia DR3 stars
         int poolN = Math.max(cometAnchorCount, 256);
         int idx0 = (int) Math.floorMod(mix64(h + 11L), poolN);
         Vector3f s0 = new Vector3f();
@@ -379,11 +728,7 @@ public class EndSkyPass {
             int cand = (int) Math.floorMod(mix64(h + 23L + attempt * 7L), poolN);
             getAnchorStarDir(cand, s1);
             float dp = s0.dot(s1);
-            // Angular transit between 32 deg and 106 deg, keeping arc generally above lower void
-            if (dp > -0.28f && dp < 0.85f && (s0.y + s1.y) > -0.25f) {
-                idx1 = cand;
-                break;
-            }
+            if (dp > -0.28f && dp < 0.85f && (s0.y + s1.y) > -0.25f) { idx1 = cand; break; }
         }
         getAnchorStarDir(idx1, s1);
 
@@ -392,15 +737,14 @@ public class EndSkyPass {
         else orbitN.normalize();
 
         double bowRad = (rand01(h + 5L) * 2.0 - 1.0) * 0.22;
-        double qAu    = 0.34 + rand01(h + 6L) * 0.68; // perihelion distance 0.34..1.02 AU
+        double qAu    = 0.34 + rand01(h + 6L) * 0.68;
         double mMax   = 2.6 + rand01(h + 7L) * 1.4;
 
-        // Keplerian parabolic time progression (slow near stars, fastest at perihelion!)
-        double uLin = (worldTicks - startTick) / duration; // 0..1
-        double tau  = uLin * 2.0 - 1.0;                    // -1..+1
+        double uLin = (worldTicks - startTick) / duration;
+        double tau  = uLin * 2.0 - 1.0;
         double dCur = solveBarker(tau * mMax);
         double dMax = solveBarker(mMax);
-        double s    = (Math.atan(dCur) / Math.atan(dMax)) * 0.5 + 0.5; // 0 at S0, 0.5 at perihelion, 1 at S1
+        double s    = (Math.atan(dCur) / Math.atan(dMax)) * 0.5 + 0.5;
 
         Vector3f head = evalOrbitDir(s0, s1, orbitN, s, bowRad, out.headDir);
         double eps = 0.0025;
@@ -411,7 +755,6 @@ public class EndSkyPass {
         if (velTan.lengthSquared() < 1e-8f) velTan.set(orbitN);
         else velTan.normalize();
 
-        // Physical distance & sublimation activity (real comet brightness & tail growth curve)
         double rAu      = qAu * (1.0 + dCur * dCur);
         double activity = Math.max(0.0, Math.min(1.0, Math.pow(qAu / rAu, 1.55)));
         double brightMul = 0.52 + 0.92 * Math.pow(0.45 / Math.max(qAu, 0.28), 0.62);
@@ -429,9 +772,7 @@ public class EndSkyPass {
         out.comaBright   = (float) (comaEnv * Math.pow(activity, 1.15) * brightMul);
         out.tailBright   = (float) (tailEnv * Math.pow(activity, 1.32) * brightMul);
 
-        // True 3D anti-stellar vector from HD 92206 + 4.5 deg stellar-wind aberration behind velocity
-        Vector3f antiStar3D = new Vector3f(-HD92206_DIR.x, -HD92206_DIR.y, -HD92206_DIR.z)
-            .fma(-0.08f, velTan).normalize();
+        Vector3f antiStar3D = new Vector3f(-HD92206_DIR.x, -HD92206_DIR.y, -HD92206_DIR.z).fma(-0.08f, velTan).normalize();
         Vector3f ionProj = new Vector3f(antiStar3D).fma(-antiStar3D.dot(head), head);
         float foreshorten = ionProj.length();
         if (foreshorten < 0.12f) {
@@ -442,19 +783,16 @@ public class EndSkyPass {
         out.ionDir.set(ionProj);
         out.perpDir.set(head).cross(out.ionDir).normalize();
 
-        // Project -velTan into (ionDir, perpDir) to determine physical curved dust tail deflection
         float negVelY = (-velTan.x * out.perpDir.x - velTan.y * out.perpDir.y - velTan.z * out.perpDir.z);
         float curveSign = (negVelY >= 0f) ? 1f : -1f;
         float curveAmt  = Math.max(0.18f, Math.min(0.92f, Math.abs(negVelY)));
 
-        // Prograde +velTan direction in (ion, perp) for optional perspective anti-tail
         float atX = velTan.dot(out.ionDir);
         float atY = velTan.dot(out.perpDir);
         float atL = (float) Math.sqrt(atX * atX + atY * atY);
         if (atL > 1e-4f) { out.antiTailDirX = atX / atL; out.antiTailDirY = atY / atL; }
         else             { out.antiTailDirX = -1f;       out.antiTailDirY = 0f; }
 
-        // Unique per-comet composition & angular scale (subtle telescopic to Great Comet!)
         float scaleMul   = (float) ((0.65 + rand01(h + 8L) * 0.95) * Math.pow(0.55 / Math.max(qAu, 0.30), 0.45));
         float perspScale = 0.32f + 0.68f * Math.min(1.0f, foreshorten);
         float growth     = (float) (tailEnv * (0.28 + 0.72 * Math.pow(activity, 0.85)));
@@ -470,7 +808,6 @@ public class EndSkyPass {
         out.antiTailAmt  = (rand01(h + 14L) < 0.28) ? (float) (0.25 + 0.35 * activity) : 0.0f;
         out.cometSeed    = (float) rand01(h + 15L) * 100.0f;
 
-        // Exact gnomonic bounding mesh covering nucleus + coma + anti-tail + full ion & curved dust tails
         float antiLen = (out.antiTailAmt > 0.01f) ? (out.dustLen * 0.42f) : 0.0f;
         float xMin = -Math.max(0.036f, antiLen + 0.028f);
         float xMax = Math.max(out.ionLen, out.dustLen) * 1.38f + 0.032f;
@@ -504,13 +841,9 @@ public class EndSkyPass {
     private void updateCometState(double smoothTicks, long worldSeed) {
         activeComet.active = false;
         long curEpoch = Math.floorDiv((long) Math.floor(smoothTicks), COMET_EPOCH_TICKS);
-
-        // Check current and previous epoch (handles comets overlapping an epoch boundary cleanly)
         if (!evaluateCometEpoch(curEpoch, smoothTicks, worldSeed, activeComet)) {
             evaluateCometEpoch(curEpoch - 1L, smoothTicks, worldSeed, activeComet);
         }
-
-        // One-shot clean console status whenever an apparition starts or space turns quiet
         long logKey = activeComet.active ? (activeComet.epochId * 2L + 1L) : (curEpoch * 2L);
         if (logKey != lastLoggedCometKey) {
             lastLoggedCometKey = logKey;
@@ -520,24 +853,6 @@ public class EndSkyPass {
                     activeComet.epochId, activeComet.progress * 100f,
                     activeComet.perihelionAu, formatCompass(activeComet.headDir)
                 ));
-            } else {
-                // Find next upcoming comet for diagnostics
-                for (long e = curEpoch; e <= curEpoch + 5L; e++) {
-                    long h = mix64(worldSeed ^ (e * 0x9E3779B97F4A7C15L) ^ 0xC0AE7B123456789AL);
-                    if (rand01(h + 1L) > COMET_SPAWN_PROB) continue;
-                    double startTick = (double) e * (double) COMET_EPOCH_TICKS + 200.0 + rand01(h + 2L) * 2400.0;
-                    if (startTick > smoothTicks) {
-                        int poolN = Math.max(cometAnchorCount, 256);
-                        int idx0 = (int) Math.floorMod(mix64(h + 11L), poolN);
-                        Vector3f s0 = new Vector3f();
-                        getAnchorStarDir(idx0, s0);
-                        System.out.println(String.format(
-                            "[OptimShader] Deep space quiet â€” next Comet #%d emerges in %.0fs (%s)",
-                            e, (startTick - smoothTicks) / 20.0, formatCompass(s0)
-                        ));
-                        break;
-                    }
-                }
             }
         }
     }
@@ -592,98 +907,6 @@ public class EndSkyPass {
         return null;
     }
 
-    private void loadManifestPlates(String manifestPath) {
-        try (InputStream is = EndSkyPass.class.getResourceAsStream(manifestPath)) {
-            if (is == null) return;
-            String jsonText = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-            JsonElement root = JsonParser.parseString(jsonText);
-            JsonArray arr = null;
-            if (root.isJsonArray()) {
-                arr = root.getAsJsonArray();
-            } else if (root.isJsonObject()) {
-                JsonObject ro = root.getAsJsonObject();
-                for (String key : new String[]{"plates", "objects", "entries", "items"}) {
-                    if (ro.has(key) && ro.get(key).isJsonArray()) { arr = ro.get(key).getAsJsonArray(); break; }
-                }
-            }
-            if (arr == null) return;
-
-            for (JsonElement el : arr) {
-                if (!el.isJsonObject()) continue;
-                JsonObject o = el.getAsJsonObject();
-                String rawFile = getJsonString(o, "file", "filename", "texture", "path");
-                if (rawFile == null || rawFile.isEmpty()) continue;
-                String baseName = rawFile.substring(Math.max(rawFile.lastIndexOf('/'), rawFile.lastIndexOf('\\')) + 1);
-
-                float dx = getJsonFloat(o, 0f, "dx");
-                float dy = getJsonFloat(o, 0f, "dy");
-                float dz = getJsonFloat(o, -1f, "dz");
-                float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
-                if (len < 1e-5f) continue;
-                dx /= len; dy /= len; dz /= len;
-
-                float spanX = getJsonFloat(o, 2.0f, "spanXDeg", "span_x_deg", "widthDeg");
-                float spanY = getJsonFloat(o, spanX, "spanYDeg", "span_y_deg", "heightDeg");
-                float roll  = getJsonFloat(o, 0f, "rollDeg", "roll_deg", "roll");
-                float gain  = getJsonFloat(o, 1.0f, "gain", "brightness");
-                float occl  = getJsonFloat(o, 0.72f, "occlude", "occlusion");
-
-                int tex = tryLoadTexture2D("/assets/optimshader/textures/end/" + baseName, false);
-                if (tex != 0) {
-                    manifestPlates.add(new ManifestPlate(tex, dx, dy, dz, spanX, spanY, roll, gain, occl));
-                }
-            }
-            System.out.println("[OptimShader] Loaded " + manifestPlates.size() + " Tier 2-4 manifest sky plates from " + manifestPath);
-        } catch (Exception e) {
-            System.err.println("[OptimShader] Failed loading manifest " + manifestPath + ": " + e.getMessage());
-        }
-    }
-
-    private static int tryLoadMwBeltArray(String[] paths) {
-        int tex = 0, w0 = 0, h0 = 0;
-        for (int layer = 0; layer < paths.length; layer++) {
-            ByteBuffer raw = null, pixels = null;
-            try (InputStream is = EndSkyPass.class.getResourceAsStream(paths[layer])) {
-                if (is == null) { if (tex != 0) GL11.glDeleteTextures(tex); return 0; }
-                byte[] bytes = is.readAllBytes();
-                raw = MemoryUtil.memAlloc(bytes.length);
-                raw.put(bytes).flip();
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    IntBuffer w = stack.mallocInt(1), h = stack.mallocInt(1), c = stack.mallocInt(1);
-                    STBImage.stbi_set_flip_vertically_on_load(false);
-                    pixels = STBImage.stbi_load_from_memory(raw, w, h, c, 4);
-                    if (pixels == null) { if (tex != 0) GL11.glDeleteTextures(tex); return 0; }
-                    int fw = w.get(0), fh = h.get(0);
-                    if (layer == 0) {
-                        w0 = fw; h0 = fh;
-                        tex = GL11.glGenTextures();
-                        GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, tex);
-                        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
-                        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-                        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
-                        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR_MIPMAP_LINEAR);
-                        GL12.glTexImage3D(GL30.GL_TEXTURE_2D_ARRAY, 0, GL11.GL_RGBA8, w0, h0, paths.length, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
-                    } else if (fw != w0 || fh != h0) {
-                        GL11.glDeleteTextures(tex); return 0;
-                    }
-                    try (GlUnpackGuard ignored = new GlUnpackGuard(1)) {
-                        GL12.glTexSubImage3D(GL30.GL_TEXTURE_2D_ARRAY, 0, 0, 0, layer, w0, h0, 1, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
-                    }
-                }
-            } catch (Exception e) {
-                if (tex != 0) GL11.glDeleteTextures(tex); return 0;
-            } finally {
-                if (pixels != null) STBImage.stbi_image_free(pixels);
-                if (raw != null) MemoryUtil.memFree(raw);
-            }
-        }
-        if (tex != 0) {
-            GL30.glGenerateMipmap(GL30.GL_TEXTURE_2D_ARRAY);
-            System.out.println("[OptimShader] Loaded 4-strip Starless Galactic Belt (" + w0 + "x" + h0 + " x 4)");
-        }
-        return tex;
-    }
-
     private static int createEmpty2DArray() {
         int tex = GL11.glGenTextures();
         GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, tex);
@@ -691,12 +914,12 @@ public class EndSkyPass {
         GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
         GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
         GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
-        ByteBuffer fb = MemoryUtil.memAlloc(16);
+        ByteBuffer fb = MemoryUtil.memAlloc(12);
         try {
-            for (int i = 0; i < 16; i++) fb.put((byte) 0);
+            for (int i = 0; i < 12; i++) fb.put((byte) 0);
             fb.flip();
             try (GlUnpackGuard ignored = new GlUnpackGuard(1)) {
-                GL12.glTexImage3D(GL30.GL_TEXTURE_2D_ARRAY, 0, GL11.GL_RGBA8, 1, 1, 4, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, fb);
+                GL12.glTexImage3D(GL30.GL_TEXTURE_2D_ARRAY, 0, GL11.GL_RGB8, 1, 1, 4, 0, GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, fb);
             }
         } finally { MemoryUtil.memFree(fb); }
         return tex;
@@ -707,63 +930,15 @@ public class EndSkyPass {
         GL11.glBindTexture(GL12.GL_TEXTURE_3D, tex);
         GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_BASE_LEVEL, 0);
         GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_MAX_LEVEL, 0);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_S, wrapMode);
-        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_T, wrapMode);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_WRAP_S, wrapMode);
+        GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL11.GL_TEXTURE_WRAP_T, wrapMode);
         GL11.glTexParameteri(GL12.GL_TEXTURE_3D, GL12.GL_TEXTURE_WRAP_R, wrapMode);
         try (GlUnpackGuard ignored = new GlUnpackGuard(1)) {
             GL12.glTexImage3D(GL12.GL_TEXTURE_3D, 0, GL11.GL_RGBA8, w, h, d, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
         }
         return tex;
-    }
-
-    private static int loadOrFallbackVolume3D(String path, int expectedW, int expectedH, int expectedD) {
-        long expectedBytes = (long) expectedW * expectedH * expectedD * 4L;
-        try (InputStream is = EndSkyPass.class.getResourceAsStream(path)) {
-            if (is != null) {
-                byte[] bytes = is.readAllBytes();
-                if (bytes.length == expectedBytes) {
-                    ByteBuffer buf = MemoryUtil.memAlloc(bytes.length);
-                    try { buf.put(bytes).flip(); return uploadVolume3D(buf, expectedW, expectedH, expectedD, GL12.GL_CLAMP_TO_EDGE); }
-                    finally { MemoryUtil.memFree(buf); }
-                }
-            }
-        } catch (Exception ignored) {}
-        ByteBuffer fb = MemoryUtil.memAlloc(4);
-        try { fb.put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 0).flip(); return uploadVolume3D(fb, 1, 1, 1, GL12.GL_CLAMP_TO_EDGE); }
-        finally { MemoryUtil.memFree(fb); }
-    }
-
-    private static int tryLoadTexture2D(String path, boolean repeatHorizontal) {
-        ByteBuffer raw = null, pixels = null;
-        try (InputStream is = EndSkyPass.class.getResourceAsStream(path)) {
-            if (is == null) return 0;
-            byte[] bytes = is.readAllBytes();
-            raw = MemoryUtil.memAlloc(bytes.length);
-            raw.put(bytes).flip();
-            try (MemoryStack stack = MemoryStack.stackPush()) {
-                IntBuffer w = stack.mallocInt(1), h = stack.mallocInt(1), c = stack.mallocInt(1);
-                STBImage.stbi_set_flip_vertically_on_load(false);
-                pixels = STBImage.stbi_load_from_memory(raw, w, h, c, 4);
-                if (pixels == null) return 0;
-                int tex = GL11.glGenTextures();
-                GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, repeatHorizontal ? GL11.GL_REPEAT : GL12.GL_CLAMP_TO_EDGE);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR_MIPMAP_LINEAR);
-                try (GlUnpackGuard ignored = new GlUnpackGuard(1)) {
-                    GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w.get(0), h.get(0), 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
-                }
-                GL30.glGenerateMipmap(GL11.GL_TEXTURE_2D);
-                return tex;
-            }
-        } catch (Exception e) { return 0; }
-        finally {
-            if (pixels != null) STBImage.stbi_image_free(pixels);
-            if (raw != null) MemoryUtil.memFree(raw);
-        }
     }
 
     private static int createEmpty2D() {
@@ -827,32 +1002,30 @@ public class EndSkyPass {
 
     private static byte toByte(float v) { return (byte) Math.max(0, Math.min(255, Math.round(v * 255f))); }
 
-    private static int createMicroNoiseVolume3D(int n) {
+    private static ByteBuffer buildMicroNoiseBuffer(int n) {
         ByteBuffer buf = MemoryUtil.memAlloc(n * n * n * 4);
-        try {
-            float inv = 1f / n;
-            for (int z = 0; z < n; z++) {
-                float uz = z * inv;
-                for (int y = 0; y < n; y++) {
-                    float uy = y * inv;
-                    for (int x = 0; x < n; x++) {
-                        float ux = x * inv;
-                        float fbm = 0.54f * tileNoise3(ux * 4, uy * 4, uz * 4, 4, 1)
-                                  + 0.30f * tileNoise3(ux * 8, uy * 8, uz * 8, 8, 2)
-                                  + 0.16f * tileNoise3(ux * 16, uy * 16, uz * 16, 16, 3);
-                        float worley = 0.65f * tileWorley3(ux * 4, uy * 4, uz * 4, 4, 11)
-                                     + 0.35f * tileWorley3(ux * 8, uy * 8, uz * 8, 8, 19);
-                        float r0 = 1f - Math.abs(tileNoise3(ux * 6, uy * 6, uz * 6, 6, 23) * 2f - 1f);
-                        float r1 = 1f - Math.abs(tileNoise3(ux * 12, uy * 12, uz * 12, 12, 29) * 2f - 1f);
-                        float ridge = 0.62f * r0 * r0 + 0.38f * r1 * r1;
-                        float warp = tileNoise3(ux * 5, uy * 5, uz * 5, 5, 41);
-                        buf.put(toByte(fbm)).put(toByte(worley)).put(toByte(ridge)).put(toByte(warp));
-                    }
+        float inv = 1f / n;
+        for (int z = 0; z < n; z++) {
+            float uz = z * inv;
+            for (int y = 0; y < n; y++) {
+                float uy = y * inv;
+                for (int x = 0; x < n; x++) {
+                    float ux = x * inv;
+                    float fbm = 0.54f * tileNoise3(ux * 4, uy * 4, uz * 4, 4, 1)
+                              + 0.30f * tileNoise3(ux * 8, uy * 8, uz * 8, 8, 2)
+                              + 0.16f * tileNoise3(ux * 16, uy * 16, uz * 16, 16, 3);
+                    float worley = 0.65f * tileWorley3(ux * 4, uy * 4, uz * 4, 4, 11)
+                                 + 0.35f * tileWorley3(ux * 8, uy * 8, uz * 8, 8, 19);
+                    float r0 = 1f - Math.abs(tileNoise3(ux * 6, uy * 6, uz * 6, 6, 23) * 2f - 1f);
+                    float r1 = 1f - Math.abs(tileNoise3(ux * 12, uy * 12, uz * 12, 12, 29) * 2f - 1f);
+                    float ridge = 0.62f * r0 * r0 + 0.38f * r1 * r1;
+                    float warp = tileNoise3(ux * 5, uy * 5, uz * 5, 5, 41);
+                    buf.put(toByte(fbm)).put(toByte(worley)).put(toByte(ridge)).put(toByte(warp));
                 }
             }
-            buf.flip();
-            return uploadVolume3D(buf, n, n, n, GL11.GL_REPEAT);
-        } finally { MemoryUtil.memFree(buf); }
+        }
+        buf.flip();
+        return buf;
     }
 
     private static int directionToSector(float dx, float dy, float dz) {
@@ -862,106 +1035,6 @@ public class EndSkyPass {
         else if (ay >= ax && ay >= az) { face = (dy >= 0f) ? 2 : 3; u = dx / ay; v = dz / ay; }
         else                           { face = (dz >= 0f) ? 4 : 5; u = dx / az; v = dy / az; }
         return face * 4 + (((u >= 0f) ? 1 : 0) + ((v >= 0f) ? 2 : 0));
-    }
-
-    private void loadPartitionedStarVbo() {
-        List<float[]> rows = loadBinaryStars("/assets/optimshader/textures/end/end_stars.bin");
-        if (rows == null || rows.isEmpty()) rows = loadCsvStars("/assets/optimshader/textures/end/end_gaia_stars.csv");
-        if (rows == null || rows.isEmpty()) return;
-
-        // Build deterministic pool of 1,024 real sky stars (above lower void, clean of hero spikes)
-        // so every comet literally emerges from and vanishes into a real cataloged star!
-        List<float[]> anchorCandidates = new ArrayList<>(1024);
-        for (float[] s : rows) {
-            if (s[7] < 0.5f && s[6] >= 0.20f && s[6] <= 0.46f && s[1] > -0.22f) {
-                anchorCandidates.add(s);
-            }
-        }
-        int anchorCap = Math.min(anchorCandidates.size(), 1024);
-        if (anchorCap > 0) {
-            cometAnchorDirs = new float[anchorCap * 3];
-            cometAnchorCount = anchorCap;
-            int step = Math.max(1, anchorCandidates.size() / anchorCap);
-            for (int i = 0; i < anchorCap; i++) {
-                float[] s = anchorCandidates.get((i * step) % anchorCandidates.size());
-                cometAnchorDirs[i * 3]     = s[0];
-                cometAnchorDirs[i * 3 + 1] = s[1];
-                cometAnchorDirs[i * 3 + 2] = s[2];
-            }
-        }
-
-        List<float[]> keptSpikes = new ArrayList<>(24);
-        final float minSpikeDot = 0.99905f;
-        for (float[] s : rows) {
-            if (s[7] > 0.5f) {
-                boolean tooClose = false;
-                for (float[] k : keptSpikes) {
-                    if (s[0] * k[0] + s[1] * k[1] + s[2] * k[2] > minSpikeDot) { tooClose = true; break; }
-                }
-                if (tooClose) s[7] = 0.0f;
-                else keptSpikes.add(s);
-            }
-        }
-
-        @SuppressWarnings("unchecked")
-        List<float[]>[] buckets = new ArrayList[NUM_SECTORS];
-        for (int i = 0; i < NUM_SECTORS; i++) buckets[i] = new ArrayList<>();
-        for (float[] s : rows) buckets[directionToSector(s[0], s[1], s[2])].add(s);
-
-        final int floatsPerVert = 10;
-        FloatBuffer data = MemoryUtil.memAllocFloat(rows.size() * 6 * floatsPerVert);
-        int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
-        int prevVbo = GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
-        try {
-            int cursorVert = 0;
-            for (int sec = 0; sec < NUM_SECTORS; sec++) {
-                List<float[]> list = buckets[sec];
-                sectorFirstVertex[sec] = cursorVert;
-                sectorVertexCount[sec] = list.size() * 6;
-                if (list.isEmpty()) { sectorRadius[sec] = 0f; continue; }
-                float sx = 0f, sy = 0f, sz = 0f;
-                for (float[] s : list) {
-                    sx += s[0]; sy += s[1]; sz += s[2];
-                    for (int c = 0; c < 6; c++) {
-                        data.put(s[0]).put(s[1]).put(s[2]);
-                        data.put(s[3]).put(s[4]).put(s[5]);
-                        data.put(QUAD_CORNERS[c * 2]).put(QUAD_CORNERS[c * 2 + 1]);
-                        data.put(s[6]).put(s[7]);
-                    }
-                }
-                cursorVert += list.size() * 6;
-                float len = (float) Math.sqrt(sx * sx + sy * sy + sz * sz);
-                if (len < 1e-5f) {
-                    sectorCenterX[sec] = 0f; sectorCenterY[sec] = 0f; sectorCenterZ[sec] = -1f; sectorRadius[sec] = 2f;
-                } else {
-                    float cx = sx / len, cy = sy / len, cz = sz / len;
-                    sectorCenterX[sec] = cx; sectorCenterY[sec] = cy; sectorCenterZ[sec] = cz;
-                    float maxD2 = 0f;
-                    for (float[] s : list) {
-                        float dx = s[0] - cx, dy = s[1] - cy, dz = s[2] - cz;
-                        float d2 = dx * dx + dy * dy + dz * dz;
-                        if (d2 > maxD2) maxD2 = d2;
-                    }
-                    sectorRadius[sec] = (float) Math.sqrt(maxD2);
-                }
-            }
-            data.flip();
-            starVao = GL30.glGenVertexArrays();
-            starVbo = GL15.glGenBuffers();
-            GL30.glBindVertexArray(starVao);
-            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, starVbo);
-            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, data, GL15.GL_STATIC_DRAW);
-            int stride = floatsPerVert * Float.BYTES;
-            GL20.glEnableVertexAttribArray(0); GL20.glVertexAttribPointer(0, 3, GL11.GL_FLOAT, false, stride, 0L);
-            GL20.glEnableVertexAttribArray(1); GL20.glVertexAttribPointer(1, 3, GL11.GL_FLOAT, false, stride, 3L * Float.BYTES);
-            GL20.glEnableVertexAttribArray(2); GL20.glVertexAttribPointer(2, 2, GL11.GL_FLOAT, false, stride, 6L * Float.BYTES);
-            GL20.glEnableVertexAttribArray(3); GL20.glVertexAttribPointer(3, 2, GL11.GL_FLOAT, false, stride, 8L * Float.BYTES);
-            System.out.println("[OptimShader] Loaded " + rows.size() + " End stars (" + cometAnchorCount + " comet anchor stars)");
-        } finally {
-            GL30.glBindVertexArray(prevVao);
-            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, prevVbo);
-            MemoryUtil.memFree(data);
-        }
     }
 
     private static List<float[]> loadBinaryStars(String path) {
@@ -1046,33 +1119,33 @@ public class EndSkyPass {
 
     public void render(Matrix4f projMat, Matrix4f viewMat, float elapsedSec) {
         ensureInit();
-        if (bgShader == null || skyShader == null || emptyVao == 0 || volNoiseTex == 0) return;
+        if (bgShader == null || skyShader == null || volNoiseTex == 0) return;
 
-        // Gather deterministic world time & persistent world/server seed
-        long worldTicks = 0L;
-        long worldSeed  = 0x5EEDC0DE1234L;
-        boolean paused  = false;
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc != null) {
-            paused = mc.isPaused();
-            if (mc.world != null) {
-                worldTicks = mc.world.getTime();
+        double smoothTicks = 0.0;
+        if (ENABLE_COMETS) {
+            long worldTicks = 0L;
+            long worldSeed  = 0x5EEDC0DE1234L;
+            boolean paused  = false;
+            MinecraftClient mc = MinecraftClient.getInstance();
+            if (mc != null) {
+                paused = mc.isPaused();
+                if (mc.world != null) worldTicks = mc.world.getTime();
+                IntegratedServer srv = mc.getServer();
+                if (srv != null) {
+                    ServerWorld endW = srv.getWorld(World.END);
+                    if (endW != null) worldSeed = endW.getSeed();
+                } else if (mc.getCurrentServerEntry() != null && mc.getCurrentServerEntry().address != null) {
+                    worldSeed = mc.getCurrentServerEntry().address.hashCode() * 0x9E3779B97F4A7C15L;
+                }
             }
-            IntegratedServer srv = mc.getServer();
-            if (srv != null) {
-                ServerWorld endW = srv.getWorld(World.END);
-                if (endW != null) worldSeed = endW.getSeed();
-            } else if (mc.getCurrentServerEntry() != null && mc.getCurrentServerEntry().address != null) {
-                worldSeed = mc.getCurrentServerEntry().address.hashCode() * 0x9E3779B97F4A7C15L;
+            if (worldTicks != lastWorldTick) {
+                lastWorldTick = worldTicks;
+                lastWorldTickElapsed = elapsedSec;
             }
+            float subTick = paused ? 0f : Math.max(0f, Math.min(0.99f, (elapsedSec - lastWorldTickElapsed) * 20.0f));
+            smoothTicks = (double) worldTicks + (double) subTick;
+            updateCometState(smoothTicks, worldSeed);
         }
-        if (worldTicks != lastWorldTick) {
-            lastWorldTick = worldTicks;
-            lastWorldTickElapsed = elapsedSec;
-        }
-        float subTick = paused ? 0f : Math.max(0f, Math.min(0.99f, (elapsedSec - lastWorldTickElapsed) * 20.0f));
-        double smoothTicks = (double) worldTicks + (double) subTick;
-        if (ENABLE_COMETS) updateCometState(smoothTicks, worldSeed);
 
         invProj.set(projMat).invert();
         invView.set(viewMat).invert();
@@ -1086,22 +1159,15 @@ public class EndSkyPass {
         buildViewFrustumPlanes(tanHalfX, tanHalfY);
         int visibleMask = computeVisibleVolumeMask(viewMat);
 
-        int prevVao    = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
         int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
-
-        GL13.glActiveTexture(GL13.GL_TEXTURE0); int prev3D0 = GL11.glGetInteger(GL12.GL_TEXTURE_BINDING_3D);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
         int prev2D0 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         int prevArr0 = GL11.glGetInteger(GL30.GL_TEXTURE_BINDING_2D_ARRAY);
-        GL13.glActiveTexture(GL13.GL_TEXTURE1); int prev3D1 = GL11.glGetInteger(GL12.GL_TEXTURE_BINDING_3D);
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
+        int prev3D1 = GL11.glGetInteger(GL12.GL_TEXTURE_BINDING_3D);
         int prev2D1 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE2); int prev3D2 = GL11.glGetInteger(GL12.GL_TEXTURE_BINDING_3D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE3); int prev2D3 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE4); int prev2D4 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE5); int prev2D5 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE6); int prev2D6 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE7); int prev2D7 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE8); int prev2D8 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        GL13.glActiveTexture(GL13.GL_TEXTURE9); int prev2D9 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GL13.glActiveTexture(GL13.GL_TEXTURE2);
+        int prev3D2 = GL11.glGetInteger(GL12.GL_TEXTURE_BINDING_3D);
 
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);
@@ -1109,12 +1175,11 @@ public class EndSkyPass {
         RenderSystem.disableCull();
         RenderSystem.disableBlend();
 
-        // PASS 1: Vacuum Space + 4-Strip Starless Galactic Belt
+        // PASS 1: Vacuum Space + 4-Strip Starless Galactic Belt (RGB8)
         GL13.glActiveTexture(GL13.GL_TEXTURE0); GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, mwBeltArrayTex);
         GL13.glActiveTexture(GL13.GL_TEXTURE1); GL11.glBindTexture(GL11.GL_TEXTURE_2D, milkyWayTex);
 
         bgShader.bind();
-        GL30.glBindVertexArray(emptyVao);
         bgShader.setUniformMatrix4f("uInvProj", invProj);
         bgShader.setUniformMatrix4f("uInvViewMat", invView);
         bgShader.setUniform1f("uZoomFactor", zoomFactor);
@@ -1155,7 +1220,6 @@ public class EndSkyPass {
             RenderSystem.enableBlend();
             RenderSystem.blendFunc(GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
 
-            GL13.glActiveTexture(GL13.GL_TEXTURE0); GL11.glBindTexture(GL12.GL_TEXTURE_3D, volCliffsTex);
             GL13.glActiveTexture(GL13.GL_TEXTURE1); GL11.glBindTexture(GL12.GL_TEXTURE_3D, volCarinaTex);
             GL13.glActiveTexture(GL13.GL_TEXTURE2); GL11.glBindTexture(GL12.GL_TEXTURE_3D, volNoiseTex);
             GL13.glActiveTexture(GL13.GL_TEXTURE3); GL11.glBindTexture(GL11.GL_TEXTURE_2D, cliffsWideTex);
@@ -1167,7 +1231,6 @@ public class EndSkyPass {
             GL13.glActiveTexture(GL13.GL_TEXTURE9); GL11.glBindTexture(GL11.GL_TEXTURE_2D, homunculusDetailTex);
 
             skyShader.bind();
-            GL30.glBindVertexArray(emptyVao);
             skyShader.setUniformMatrix4f("uInvProj", invProj);
             skyShader.setUniformMatrix4f("uInvViewMat", invView);
             skyShader.setUniform1f("uTime", elapsedSec);
@@ -1181,7 +1244,6 @@ public class EndSkyPass {
             skyShader.setUniform1i("uHasMysticDetail", hasMysticDetail ? 1 : 0);
             skyShader.setUniform1i("uHasGemDetail", hasGemDetail ? 1 : 0);
             skyShader.setUniform1i("uHasHomunculusDetail", hasHomunculusDetail ? 1 : 0);
-            skyShader.setUniform1i("uVolCliffs", 0);
             skyShader.setUniform1i("uVolCarina", 1);
             skyShader.setUniform1i("uVolNoise", 2);
             skyShader.setUniform1i("uCliffsWide", 3);
@@ -1193,6 +1255,11 @@ public class EndSkyPass {
             skyShader.setUniform1i("uHomunculusDetail", 9);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             skyShader.unbind();
+
+            for (int u = 9; u >= 3; u--) {
+                GL13.glActiveTexture(GL13.GL_TEXTURE0 + u);
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+            }
         }
 
         // PASS 4: 211K+ Real GPU Gaia DR3 & Cluster Stars
@@ -1222,11 +1289,11 @@ public class EndSkyPass {
             starShader.unbind();
         }
 
-        // PASS 5: Deterministic Star-to-Star Deep-Space Comet (Frustum-Culled, Zero Idle Cost!)
+        // PASS 5: Deterministic Star-to-Star Deep-Space Comets (Parked behind ENABLE_COMETS)
         if (ENABLE_COMETS && cometShader != null && plateVao != 0 && activeComet.active && activeComet.coreBright > 0.002f) {
             if (isUnitConeVisible(viewMat, activeComet.cullCenter.x, activeComet.cullCenter.y, activeComet.cullCenter.z, activeComet.cullSinHalf)) {
                 RenderSystem.enableBlend();
-                RenderSystem.blendFunc(GL11.GL_ONE_MINUS_DST_COLOR, GL11.GL_ONE); // True Screen blend
+                RenderSystem.blendFunc(GL11.GL_ONE_MINUS_DST_COLOR, GL11.GL_ONE);
 
                 cometShader.bind();
                 GL30.glBindVertexArray(plateVao);
@@ -1258,18 +1325,10 @@ public class EndSkyPass {
         }
 
         RenderSystem.disableBlend();
-        GL13.glActiveTexture(GL13.GL_TEXTURE9); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D9);
-        GL13.glActiveTexture(GL13.GL_TEXTURE8); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D8);
-        GL13.glActiveTexture(GL13.GL_TEXTURE7); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D7);
-        GL13.glActiveTexture(GL13.GL_TEXTURE6); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D6);
-        GL13.glActiveTexture(GL13.GL_TEXTURE5); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D5);
-        GL13.glActiveTexture(GL13.GL_TEXTURE4); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D4);
-        GL13.glActiveTexture(GL13.GL_TEXTURE3); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D3);
         GL13.glActiveTexture(GL13.GL_TEXTURE2); GL11.glBindTexture(GL12.GL_TEXTURE_3D, prev3D2);
         GL13.glActiveTexture(GL13.GL_TEXTURE1); GL11.glBindTexture(GL12.GL_TEXTURE_3D, prev3D1); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D1);
-        GL13.glActiveTexture(GL13.GL_TEXTURE0); GL11.glBindTexture(GL12.GL_TEXTURE_3D, prev3D0); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D0); GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, prevArr0);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0); GL11.glBindTexture(GL11.GL_TEXTURE_2D, prev2D0); GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, prevArr0);
         GL13.glActiveTexture(prevActive);
-        GL30.glBindVertexArray(prevVao);
         RenderSystem.activeTexture(GL13.GL_TEXTURE0);
         RenderSystem.depthMask(true);
         RenderSystem.depthFunc(GL11.GL_LEQUAL);

@@ -99,6 +99,7 @@ public class SkyRenderer {
             java.util.concurrent.CompletableFuture.runAsync(overcastHero::preloadCpu),
             java.util.concurrent.CompletableFuture.runAsync(() -> { midCloudsMap.preloadCpu(); highCloudsMap.preloadCpu(); })
         );
+        endSkyPass.preloadAsync();
     }
 
     private void ensureInit() {
@@ -304,6 +305,7 @@ public class SkyRenderer {
         ensureInit();
 
         if (ctx.world() != null && ctx.world().getRegistryKey() == net.minecraft.world.World.END) {
+            uniforms.resetForNonOverworld();
             int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
             int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
             GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
@@ -323,12 +325,12 @@ public class SkyRenderer {
                 RenderSystem.disableCull();
                 RenderSystem.disableBlend();
 
-                terrainShadowPass.renderNetherOffscreen(
+                terrainShadowPass.renderAoOnlyOffscreen(
                     spectrum,
                     ctx.projectionMatrix(),
                     ctx.positionMatrix(),
                     sceneDepthTex, prevViewport[2], prevViewport[3],
-                    prevDrawFbo, prevReadFbo
+                    prevDrawFbo, prevReadFbo, true
                 );
 
                 GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
@@ -360,6 +362,7 @@ public class SkyRenderer {
         }
 
         if (ctx.world() != null && ctx.world().getRegistryKey() == net.minecraft.world.World.NETHER) {
+            uniforms.resetForNonOverworld();
             int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
             int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
             GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
@@ -694,6 +697,9 @@ public class SkyRenderer {
             (isNether || isEnd) ? 0 : lastWrittenCloudTex,
             (isNether || isEnd) ? 9999.0f : lastMinCloudY
         );
+        if (!isNether && !isEnd && radianceWetPass.didCompositeLastFrame() && optimWaterPass.isReadyToRender(spectrum, ctx.camera())) {
+            optimWaterPass.captureLitOpaqueColor();
+        }
     }
 
     public void onAfterTranslucent(WorldRenderContext ctx) {

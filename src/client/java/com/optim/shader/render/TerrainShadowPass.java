@@ -56,18 +56,26 @@ public class TerrainShadowPass {
     private int fxW = 0;
     private int fxH = 0;
 
+    private static final float HM_UNLOADED = -2000.0f;
     private int heightmapTex = 0;
     private FloatBuffer heightmapBuf = null;
+    private final float[] hmCache = new float[HM_RES * HM_RES * 4];
+    private final float[] hmScratch = new float[HM_RES * HM_RES * 4];
     private ClientWorld lastHmWorld = null;
     private float hmCenterX = Float.NaN;
     private float hmCenterZ = Float.NaN;
+    private int hmStartX = Integer.MIN_VALUE;
+    private int hmStartZ = Integer.MIN_VALUE;
+    private boolean hmHadUnloaded = false;
     private long lastHmUpdateNanos = 0L;
+    private long lastHmFullNanos = 0L;
     private boolean lastHmHadBlockLight = false;
     private int hmRevision = 0;
     private final BlockPos.Mutable mutablePos = new BlockPos.Mutable();
 
     private int lastTerrBakeHmRev = -1;
     private float lastTerrSunX = Float.NaN, lastTerrSunY = Float.NaN, lastTerrSunZ = Float.NaN;
+    private boolean cloudShadowClearedAtNight = false;
 
     private final Matrix4f invProj = new Matrix4f();
     private final Matrix4f invView = new Matrix4f();
@@ -230,40 +238,86 @@ public class TerrainShadowPass {
     private void updateHeightmapIfNeeded(ClientWorld world, float camX, float camZ, boolean needBlockLight) {
         if (world == null) return;
         long now = System.nanoTime();
-        float snapX = (float) Math.floor(camX);
-        float snapZ = (float) Math.floor(camZ);
-        boolean worldChanged = (world != lastHmWorld);
-        if (!worldChanged && !Float.isNaN(hmCenterX)) {
+        int snapX = (int) Math.floor(camX);
+        int snapZ = (int) Math.floor(camZ);
+        boolean worldChanged = (world != lastHmWorld) || Float.isNaN(hmCenterX);
+        boolean moved = false;
+        if (!worldChanged) {
             float dx = snapX - hmCenterX;
             float dz = snapZ - hmCenterZ;
-            boolean modeNeedBl = (needBlockLight && !lastHmHadBlockLight);
-            boolean timedOut = (now - lastHmUpdateNanos) > 8_000_000_000L;
-            if (!modeNeedBl && !timedOut && (dx * dx + dz * dz < 256.0f)) return;
+            moved = (dx * dx + dz * dz >= 256.0f);
+        }
+        boolean modeNeedBl    = !worldChanged && (needBlockLight && !lastHmHadBlockLight);
+        boolean retryUnloaded = !worldChanged && hmHadUnloaded && (now - lastHmUpdateNanos) > 250_000_000L;
+        boolean fullRefresh   = !worldChanged && (now - lastHmFullNanos) > 8_000_000_000L;
+        if (!worldChanged && !moved && !modeNeedBl && !retryUnloaded && !fullRefresh) return;
+
+        int half = HM_RES / 2;
+        int newStartX = (moved || worldChanged || fullRefresh || modeNeedBl) ? (snapX - half) : hmStartX;
+        int newStartZ = (moved || worldChanged || fullRefresh || modeNeedBl) ? (snapZ - half) : hmStartZ;
+
+        boolean canShift = !worldChanged && !fullRefresh && !modeNeedBl && hmStartX != Integer.MIN_VALUE;
+        if (canShift) {
+            int shiftX = newStartX - hmStartX;
+            int shiftZ = newStartZ - hmStartZ;
+            if (Math.abs(shiftX) >= HM_RES || Math.abs(shiftZ) >= HM_RES) {
+                canShift = false;
+            } else if (shiftX != 0 || shiftZ != 0) {
+                for (int iz = 0; iz < HM_RES; iz++) {
+                    int oz = iz + shiftZ;
+                    int dstRow = iz * HM_RES * 4;
+                    if (oz < 0 || oz >= HM_RES) {
+                        for (int ix = 0; ix < HM_RES; ix++) {
+                            int d = dstRow + ix * 4;
+                            hmScratch[d] = HM_UNLOADED; hmScratch[d + 1] = 0.0f; hmScratch[d + 2] = HM_UNLOADED; hmScratch[d + 3] = 0.0f;
+                        }
+                        continue;
+                    }
+                    int srcRow = oz * HM_RES * 4;
+                    for (int ix = 0; ix < HM_RES; ix++) {
+                        int ox = ix + shiftX;
+                        int d = dstRow + ix * 4;
+                        if (ox < 0 || ox >= HM_RES) {
+                            hmScratch[d] = HM_UNLOADED; hmScratch[d + 1] = 0.0f; hmScratch[d + 2] = HM_UNLOADED; hmScratch[d + 3] = 0.0f;
+                        } else {
+                            int s = srcRow + ox * 4;
+                            hmScratch[d]     = hmCache[s];
+                            hmScratch[d + 1] = hmCache[s + 1];
+                            hmScratch[d + 2] = hmCache[s + 2];
+                            hmScratch[d + 3] = hmCache[s + 3];
+                        }
+                    }
+                }
+                System.arraycopy(hmScratch, 0, hmCache, 0, hmCache.length);
+            }
         }
 
         lastHmWorld = world;
-        hmCenterX = snapX;
-        hmCenterZ = snapZ;
+        hmStartX = newStartX;
+        hmStartZ = newStartZ;
+        hmCenterX = (float) (newStartX + half);
+        hmCenterZ = (float) (newStartZ + half);
         lastHmUpdateNanos = now;
+        if (worldChanged || fullRefresh || modeNeedBl) lastHmFullNanos = now;
         lastHmHadBlockLight = needBlockLight;
         hmRevision++;
 
-        heightmapBuf.clear();
-        int half = HM_RES / 2;
-        int startX = (int) snapX - half;
-        int startZ = (int) snapZ - half;
         int bottomY = world.getBottomY();
-
         int cachedCx = Integer.MIN_VALUE;
         int cachedCz = Integer.MIN_VALUE;
         WorldChunk cachedChunk = null;
+        boolean hadUnloaded = false;
 
         for (int iz = 0; iz < HM_RES; iz++) {
-            int wz = startZ + iz;
+            int wz = newStartZ + iz;
             int cz = wz >> 4;
             int lz = wz & 15;
+            int rowOff = iz * HM_RES;
             for (int ix = 0; ix < HM_RES; ix++) {
-                int wx = startX + ix;
+                int dst = (rowOff + ix) * 4;
+                if (canShift && hmCache[dst] > -1500.0f) continue;
+
+                int wx = newStartX + ix;
                 int cx = wx >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
                     cachedCx = cx;
@@ -278,7 +332,6 @@ public class TerrainShadowPass {
                     float isCanopy = 0.0f;
                     boolean hitWater = false;
 
-                    // Fast scan: 1 step on open ground/oceans, steps down only through leaves/logs/air
                     for (int step = 0; step < 24 && y >= bottomY; step++) {
                         mutablePos.set(wx, y, wz);
                         BlockState bs = cachedChunk.getBlockState(mutablePos);
@@ -287,7 +340,6 @@ public class TerrainShadowPass {
                             continue;
                         }
                         if (!bs.getFluidState().isEmpty()) {
-                            // Water surface: break immediately (10x faster over oceans/bays, never casts fake shadows!)
                             solidTopY = (float) y + 0.20f;
                             if (occTopY < -500.0f) occTopY = solidTopY;
                             hitWater = true;
@@ -314,18 +366,23 @@ public class TerrainShadowPass {
                         mutablePos.set(wx, (int) solidTopY, wz);
                         blNorm = world.getLightLevel(LightType.BLOCK, mutablePos) * (1.0f / 15.0f);
                     }
-                    heightmapBuf.put(solidTopY);
-                    heightmapBuf.put(blNorm);
-                    heightmapBuf.put(occTopY);
-                    heightmapBuf.put(isCanopy);
+                    hmCache[dst]     = solidTopY;
+                    hmCache[dst + 1] = blNorm;
+                    hmCache[dst + 2] = occTopY;
+                    hmCache[dst + 3] = isCanopy;
                 } else {
-                    heightmapBuf.put(-1000.0f);
-                    heightmapBuf.put(0.0f);
-                    heightmapBuf.put(-1000.0f);
-                    heightmapBuf.put(0.0f);
+                    hmCache[dst]     = HM_UNLOADED;
+                    hmCache[dst + 1] = 0.0f;
+                    hmCache[dst + 2] = HM_UNLOADED;
+                    hmCache[dst + 3] = 0.0f;
+                    hadUnloaded = true;
                 }
             }
         }
+        hmHadUnloaded = hadUnloaded;
+
+        heightmapBuf.clear();
+        heightmapBuf.put(hmCache);
         heightmapBuf.flip();
 
         int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
@@ -355,17 +412,38 @@ public class TerrainShadowPass {
     ) {
         readyThisFrame = false;
         ensureInit();
+        boolean needHm = (spectrum.terrainFxMode != 2) || (spectrum.giMode != 0) || (spectrum.waterMode != 2)
+            || (uniforms.terrainWetness > 0.015f) || (uniforms.hazeDensity > 0.005f) || (uniforms.manualSpectrum > 0.01f);
         boolean needBlockLight = (uniforms.manualSpectrum > 0.01f && Math.max(uniforms.nightFactor, uniforms.twilightDark) > 0.01f);
-        updateHeightmapIfNeeded(world, camX, camZ, needBlockLight);
+        if (needHm) {
+            updateHeightmapIfNeeded(world, camX, camZ, needBlockLight);
+        }
         if (spectrum.terrainFxMode == 2 || sceneDepthTex <= 0) return;
 
         if (!ensureHalfResFbos(fullW, fullH, prevDrawFbo, prevReadFbo)) return;
 
         float shadowCenterX = (float) Math.floor(camX / SHADOW_TEXEL) * SHADOW_TEXEL;
         float shadowCenterZ = (float) Math.floor(camZ / SHADOW_TEXEL) * SHADOW_TEXEL;
-        float shadowRefY = (uniforms.cloudGenus == SkySpectrumController.GENUS_AUTO)
-            ? uniforms.lowAlt
-            : uniforms.cloudAltLow;
+        float shadowRefY;
+        if (uniforms.cloudGenus == SkySpectrumController.GENUS_AUTO || uniforms.cloudGenus == 2) {
+            boolean rainActive = (uniforms.cloudGenus == SkySpectrumController.GENUS_AUTO)
+                && (uniforms.frontStrength > 0.01f || uniforms.rainMorph > 0.01f);
+            if (rainActive) {
+                shadowRefY = (uniforms.lowGenus >= 0) ? Math.min(uniforms.lowAlt, 162.0f) : 162.0f;
+            } else if (uniforms.lowGenus >= 0) {
+                shadowRefY = uniforms.lowAlt;
+            } else if (uniforms.midGenus >= 6 && uniforms.midOp > 0.01f) {
+                shadowRefY = uniforms.midAlt;
+            } else {
+                shadowRefY = uniforms.lowAlt;
+            }
+        } else if (uniforms.cloudGenus == 6) {
+            shadowRefY = 700.0f;
+        } else if (uniforms.cloudGenus == 7) {
+            shadowRefY = 640.0f;
+        } else {
+            shadowRefY = uniforms.cloudAltLow;
+        }
         lastShadowCenterX = shadowCenterX;
         lastShadowCenterZ = shadowCenterZ;
         lastShadowRefY = shadowRefY;
@@ -373,7 +451,8 @@ public class TerrainShadowPass {
         RenderSystem.disableDepthTest();
         RenderSystem.disableBlend();
 
-        if (uniforms.sunDir.y > 0.01f) {
+        boolean sunUp = (uniforms.sunDir.y > 0.01f);
+        if (sunUp || !cloudShadowClearedAtNight) {
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, shadowFbo);
             GL11.glViewport(0, 0, SHADOW_RES, SHADOW_RES);
 
@@ -391,6 +470,7 @@ public class TerrainShadowPass {
 
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             bakeShader.unbind();
+            cloudShadowClearedAtNight = !sunUp;
         }
 
         // Event-driven 256x256 Shadow Horizon Map bake (only re-runs on heightmap update or sun movement!)
@@ -501,6 +581,18 @@ public class TerrainShadowPass {
         int fullW, int fullH,
         int prevDrawFbo, int prevReadFbo
     ) {
+        renderAoOnlyOffscreen(spectrum, projMat, viewMat, sceneDepthTex, fullW, fullH, prevDrawFbo, prevReadFbo, false);
+    }
+
+    public void renderAoOnlyOffscreen(
+        SkySpectrumController spectrum,
+        Matrix4f projMat,
+        Matrix4f viewMat,
+        int sceneDepthTex,
+        int fullW, int fullH,
+        int prevDrawFbo, int prevReadFbo,
+        boolean isEnd
+    ) {
         readyThisFrame = false;
         ensureInit();
         if (spectrum.terrainFxMode != 0 || sceneDepthTex <= 0) return;
@@ -526,7 +618,7 @@ public class TerrainShadowPass {
         lightingShader.setUniform2f("uFullInvRes", 1.0f / Math.max(fullW, 1), 1.0f / Math.max(fullH, 1));
         lightingShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
         lightingShader.setUniform1f("uFogFar", Math.max(RenderSystem.getShaderFogEnd(), 48.0f));
-        lightingShader.setUniform1i("uTerrainFxMode", 3); // Fast Nether GTAO-only path
+        lightingShader.setUniform1i("uTerrainFxMode", isEnd ? 4 : 3); // 3=Nether cavern GTAO, 4=End vacuum GTAO
 
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
         lightingShader.unbind();

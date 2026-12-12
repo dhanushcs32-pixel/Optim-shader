@@ -39,7 +39,10 @@ public class RadianceWetPass {
     private int pingIdx = 0;
     private int frameIndex = 0;
     private boolean hasPrevFrame = false;
+    private boolean compositedLastFrame = false;
     private ClientWorld lastWorld = null;
+
+    public boolean didCompositeLastFrame() { return compositedLastFrame; }
 
     private final Matrix4f invProj = new Matrix4f();
     private final Matrix4f invView = new Matrix4f();
@@ -160,6 +163,7 @@ public class RadianceWetPass {
         int cloudBufferTex,
         float minCloudY
     ) {
+        compositedLastFrame = false;
         if (world != lastWorld) {
             lastWorld = world;
             hasPrevFrame = false;
@@ -294,13 +298,17 @@ public class RadianceWetPass {
                 hasPrevFrame = true;
             } else { hasPrevFrame = false; }
 
-            // Pass R3: Full-res Early-Z Linear Composite (GL_GREATER at z=1.0 skips 100% of sky pixels)
+            // Pass R3: Full-res Early-Z Linear Composite (Overworld/End skip sky via GL_GREATER; Nether shades void fog)
             GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
             GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
             GL11.glViewport(viewport[0], viewport[1], fullW, fullH);
 
-            RenderSystem.enableDepthTest();
-            RenderSystem.depthFunc(GL11.GL_GREATER);
+            if (isNether) {
+                RenderSystem.disableDepthTest();
+            } else {
+                RenderSystem.enableDepthTest();
+                RenderSystem.depthFunc(GL11.GL_GREATER);
+            }
 
             cloudTextures.bindWeather(0);
             GL13.glActiveTexture(GL13.GL_TEXTURE1);
@@ -393,6 +401,7 @@ public class RadianceWetPass {
 
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             compositeShader.unbind();
+            compositedLastFrame = true;
         } finally {
             GL13.glActiveTexture(GL13.GL_TEXTURE9);
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);

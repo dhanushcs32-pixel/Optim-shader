@@ -2,6 +2,7 @@ package com.optim.shader.render;
 
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.enums.CameraSubmersionType;
 import net.minecraft.client.MinecraftClient;
@@ -9,11 +10,14 @@ import net.minecraft.client.gl.Framebuffer;
 import net.minecraft.client.render.BufferRenderer;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.item.Item;
 import net.minecraft.registry.Registries;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
+
+import java.util.IdentityHashMap;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.lwjgl.opengl.GL11;
@@ -83,6 +87,91 @@ public class OptimPostPass {
     private final int[] prevViewport = new int[4];
     private final int[] savedTex2D = new int[4];
     private int frameIndex = 0;
+
+    private static final class LightSpec {
+        final float r, g, b, radius, intensity, yOff, clearance;
+        final int kind;
+        final boolean hasHalo, isLava;
+        LightSpec(float r, float g, float b, float radius, float intensity, float yOff, float clearance, int kind, boolean hasHalo, boolean isLava) {
+            this.r = r; this.g = g; this.b = b; this.radius = radius; this.intensity = intensity;
+            this.yOff = yOff; this.clearance = clearance; this.kind = kind; this.hasHalo = hasHalo; this.isLava = isLava;
+        }
+    }
+
+    private static final class HandLightSpec {
+        final float r, g, b, radius, intensity;
+        HandLightSpec(float r, float g, float b, float radius, float intensity) {
+            this.r = r; this.g = g; this.b = b; this.radius = radius; this.intensity = intensity;
+        }
+    }
+
+    private static final LightSpec NO_LIGHT = new LightSpec(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0, false, false);
+    private static final HandLightSpec NO_HAND_LIGHT = new HandLightSpec(0f, 0f, 0f, 0f, 0f);
+    private static final IdentityHashMap<Block, LightSpec> BLOCK_LIGHT_CACHE = new IdentityHashMap<>(64);
+    private static final IdentityHashMap<Item, HandLightSpec> ITEM_LIGHT_CACHE = new IdentityHashMap<>(32);
+
+    private static LightSpec classifyBlock(Block block) {
+        LightSpec spec = BLOCK_LIGHT_CACHE.get(block);
+        if (spec != null) return spec;
+        String path = Registries.BLOCK.getId(block).getPath();
+        if (path.contains("end_portal") || path.contains("end_gateway") || path.contains("spawner")) {
+            spec = NO_LIGHT;
+        } else if (path.contains("lava")) {
+            spec = new LightSpec(1.00f, 0.36f, 0.06f, 7.6f, 0.88f, 0.50f, 0.96f, 2, false, true);
+        } else if (path.contains("soul_")) {
+            spec = new LightSpec(0.14f, 0.82f, 1.00f, 6.2f, 0.96f, path.contains("lantern") ? 0.34f : 0.58f, 0.40f, path.contains("fire") ? 1 : 0, true, false);
+        } else if (path.equals("lantern")) {
+            spec = new LightSpec(1.00f, 0.54f, 0.14f, 5.8f, 0.94f, 0.34f, 0.40f, 0, true, false);
+        } else if (path.contains("torch") && !path.contains("redstone")) {
+            spec = new LightSpec(1.00f, 0.56f, 0.16f, 5.4f, 0.84f, 0.62f, 0.40f, 0, true, false);
+        } else if (path.contains("campfire") || path.equals("fire")) {
+            spec = new LightSpec(1.00f, 0.44f, 0.09f, 6.6f, 0.96f, 0.48f, 0.40f, 1, true, false);
+        } else if (path.equals("shroomlight")) {
+            spec = new LightSpec(1.00f, 0.64f, 0.20f, 8.0f, 1.15f, 0.50f, 0.96f, 1, false, false);
+        } else if (path.equals("glowstone")) {
+            spec = new LightSpec(1.00f, 0.74f, 0.26f, 8.2f, 1.18f, 0.50f, 0.96f, 1, false, false);
+        } else if (path.equals("crying_obsidian")) {
+            spec = new LightSpec(0.62f, 0.18f, 1.00f, 5.4f, 0.86f, 0.50f, 0.96f, 1, false, false);
+        } else if (path.equals("respawn_anchor")) {
+            spec = new LightSpec(0.70f, 0.22f, 1.00f, 6.4f, 1.00f, 0.50f, 0.96f, 0, false, false);
+        } else if (path.equals("sea_lantern") || path.equals("conduit") || path.equals("beacon")) {
+            spec = new LightSpec(0.56f, 0.88f, 1.00f, 6.4f, 0.88f, 0.50f, 0.96f, 0, false, false);
+        } else if (path.contains("froglight") || path.contains("lamp") || path.contains("jack_o_lantern")) {
+            spec = new LightSpec(1.00f, 0.68f, 0.26f, 6.4f, 0.92f, 0.50f, 0.96f, 0, false, false);
+        } else if (path.contains("candle")) {
+            spec = new LightSpec(1.00f, 0.60f, 0.22f, 4.0f, 0.60f, 0.42f, 0.40f, 0, true, false);
+        } else if (path.equals("end_rod")) {
+            spec = new LightSpec(0.96f, 0.90f, 1.00f, 6.2f, 0.92f, 0.50f, 0.40f, 0, true, false);
+        } else if (path.equals("nether_portal")) {
+            spec = new LightSpec(0.64f, 0.20f, 1.00f, 6.8f, 0.98f, 0.50f, 0.92f, 1, false, false);
+        } else {
+            spec = NO_LIGHT;
+        }
+        BLOCK_LIGHT_CACHE.put(block, spec);
+        return spec;
+    }
+
+    private static HandLightSpec classifyHandItem(Item item) {
+        HandLightSpec spec = ITEM_LIGHT_CACHE.get(item);
+        if (spec != null) return spec;
+        String p = Registries.ITEM.getId(item).getPath();
+        if (p.contains("lantern") || p.contains("torch") || p.contains("campfire") || p.contains("glowstone")
+            || p.contains("shroomlight") || p.contains("froglight") || p.equals("end_rod") || p.equals("blaze_rod")) {
+            if (p.contains("soul_")) {
+                spec = new HandLightSpec(0.16f, 0.82f, 1.00f, 6.6f, 0.88f);
+            } else if (p.equals("sea_lantern")) {
+                spec = new HandLightSpec(0.58f, 0.90f, 1.00f, 7.0f, 0.82f);
+            } else if (p.equals("end_rod")) {
+                spec = new HandLightSpec(0.94f, 0.88f, 1.00f, 6.2f, 0.78f);
+            } else {
+                spec = new HandLightSpec(1.00f, 0.56f, 0.16f, 7.2f, 0.92f);
+            }
+        } else {
+            spec = NO_HAND_LIGHT;
+        }
+        ITEM_LIGHT_CACHE.put(item, spec);
+        return spec;
+    }
 
     public void ensureInit() {
         if (godrayShader == null) {
@@ -210,21 +299,20 @@ public class OptimPostPass {
                                     float dist2 = ddx * ddx + dyz2;
                                     if (dist2 > maxDist2) continue;
 
-                                    String path = Registries.BLOCK.getId(st.getBlock()).getPath();
-                                    if (path.contains("end_portal") || path.contains("end_gateway") || path.contains("spawner")) {
-                                        continue;
-                                    }
+                                    LightSpec spec = classifyBlock(st.getBlock());
+                                    if (spec == NO_LIGHT) continue;
 
                                     // Skip completely buried blocks so hidden shroomlights/lava never bleed through walls
                                     if (isSectionBlockBuried(sec, lx, ly, lz)) continue;
 
-                                    float yOff = 0.50f;
-                                    float r, g, b, radius, intensity;
-                                    float clearance = 0.40f;
-                                    int kind = 0; // 0 = distinct point, 1 = clusterable vein, 2 = lava fall/shore
-                                    boolean hasHalo = false;
+                                    float yOff = spec.yOff;
+                                    float r = spec.r, g = spec.g, b = spec.b;
+                                    float radius = spec.radius, intensity = spec.intensity;
+                                    float clearance = spec.clearance;
+                                    int kind = spec.kind;
+                                    boolean hasHalo = spec.hasHalo;
 
-                                    if (path.contains("lava")) {
+                                    if (spec.isLava) {
                                         int ibx = baseX + lx;
                                         int iby = baseY + ly;
                                         int ibz = baseZ + lz;
@@ -232,9 +320,7 @@ public class OptimPostPass {
                                         boolean sLava = isFluidNeighbor(world, sec, lx, ly, lz + 1, ibx, iby, ibz + 1);
                                         boolean eLava = isFluidNeighbor(world, sec, lx + 1, ly, lz, ibx + 1, iby, ibz);
                                         boolean wLava = isFluidNeighbor(world, sec, lx - 1, ly, lz, ibx - 1, iby, ibz);
-                                        // Skip ALL interior lava-ocean tiles (both Y=31 surface and submerged Y<=30!)
                                         if (nLava && sLava && eLava && wLava) continue;
-                                        // Skip submerged lava blocks with zero open air neighbors
                                         boolean touchesAir = isOpenAirNeighbor(world, sec, lx, ly + 1, lz, ibx, iby + 1, ibz)
                                             || isOpenAirNeighbor(world, sec, lx + 1, ly, lz, ibx + 1, iby, ibz)
                                             || isOpenAirNeighbor(world, sec, lx - 1, ly, lz, ibx - 1, iby, ibz)
@@ -246,76 +332,8 @@ public class OptimPostPass {
                                         boolean belowLava = isFluidNeighbor(world, sec, lx, ly - 1, lz, ibx, iby - 1, ibz);
                                         boolean isLavaFall = aboveLava || (belowLava && !nLava && !sLava && !eLava && !wLava);
                                         yOff = isLavaFall ? 0.50f : 1.32f;
-                                        r = 1.00f; g = 0.36f; b = 0.06f;
                                         radius = isLavaFall ? 8.6f : 7.6f;
                                         intensity = isLavaFall ? 1.05f : 0.88f;
-                                        clearance = 0.96f;
-                                        kind = 2;
-                                    } else if (path.contains("soul_")) {
-                                        r = 0.14f; g = 0.82f; b = 1.00f;
-                                        yOff = path.contains("lantern") ? 0.34f : 0.58f;
-                                        radius = 6.2f; intensity = 0.96f;
-                                        kind = path.contains("fire") ? 1 : 0;
-                                        hasHalo = true;
-                                    } else if (path.equals("lantern")) {
-                                        r = 1.00f; g = 0.54f; b = 0.14f;
-                                        yOff = 0.34f;
-                                        radius = 5.8f; intensity = 0.94f;
-                                        hasHalo = true;
-                                    } else if (path.contains("torch") && !path.contains("redstone")) {
-                                        r = 1.00f; g = 0.56f; b = 0.16f;
-                                        yOff = 0.62f;
-                                        radius = 5.4f; intensity = 0.84f;
-                                        hasHalo = true;
-                                    } else if (path.contains("campfire") || path.equals("fire")) {
-                                        r = 1.00f; g = 0.44f; b = 0.09f;
-                                        yOff = 0.48f;
-                                        radius = 6.6f; intensity = 0.96f;
-                                        kind = 1;
-                                        hasHalo = true;
-                                    } else if (path.equals("shroomlight")) {
-                                        r = 1.00f; g = 0.64f; b = 0.20f;
-                                        radius = 8.0f; intensity = 1.15f;
-                                        clearance = 0.96f;
-                                        kind = 1;
-                                    } else if (path.equals("glowstone")) {
-                                        r = 1.00f; g = 0.74f; b = 0.26f;
-                                        radius = 8.2f; intensity = 1.18f;
-                                        clearance = 0.96f;
-                                        kind = 1;
-                                    } else if (path.equals("crying_obsidian")) {
-                                        r = 0.62f; g = 0.18f; b = 1.00f;
-                                        radius = 5.4f; intensity = 0.86f;
-                                        clearance = 0.96f;
-                                        kind = 1;
-                                    } else if (path.equals("respawn_anchor")) {
-                                        r = 0.70f; g = 0.22f; b = 1.00f;
-                                        radius = 6.4f; intensity = 1.00f;
-                                        clearance = 0.96f;
-                                    } else if (path.equals("sea_lantern") || path.equals("conduit") || path.equals("beacon")) {
-                                        r = 0.56f; g = 0.88f; b = 1.00f;
-                                        radius = 6.4f; intensity = 0.88f;
-                                        clearance = 0.96f;
-                                    } else if (path.contains("froglight") || path.contains("lamp") || path.contains("jack_o_lantern")) {
-                                        r = 1.00f; g = 0.68f; b = 0.26f;
-                                        radius = 6.4f; intensity = 0.92f;
-                                        clearance = 0.96f;
-                                    } else if (path.contains("candle")) {
-                                        r = 1.00f; g = 0.60f; b = 0.22f;
-                                        yOff = 0.42f;
-                                        radius = 4.0f; intensity = 0.60f;
-                                        hasHalo = true;
-                                    } else if (path.equals("end_rod")) {
-                                        r = 0.96f; g = 0.90f; b = 1.00f;
-                                        radius = 6.2f; intensity = 0.92f;
-                                        hasHalo = true;
-                                    } else if (path.equals("nether_portal")) {
-                                        r = 0.64f; g = 0.20f; b = 1.00f;
-                                        radius = 6.8f; intensity = 0.98f;
-                                        clearance = 0.92f;
-                                        kind = 1;
-                                    } else {
-                                        continue;
                                     }
 
                                     // Smooth forward-cone priority (no hard jump; nearby compact emitters stay pinned)
@@ -357,28 +375,16 @@ public class OptimPostPass {
         if (mc.player != null) {
             net.minecraft.item.ItemStack mainSt = mc.player.getMainHandStack();
             net.minecraft.item.ItemStack offSt  = mc.player.getOffHandStack();
-            String hPath = "";
+            HandLightSpec hSpec = NO_HAND_LIGHT;
             boolean isMain = true;
             if (!mainSt.isEmpty()) {
-                String p = Registries.ITEM.getId(mainSt.getItem()).getPath();
-                if (p.contains("lantern") || p.contains("torch") || p.contains("campfire") || p.contains("glowstone") || p.contains("shroomlight") || p.contains("froglight") || p.equals("end_rod") || p.equals("blaze_rod")) {
-                    hPath = p;
-                    isMain = true;
-                }
+                hSpec = classifyHandItem(mainSt.getItem());
             }
-            if (hPath.isEmpty() && !offSt.isEmpty()) {
-                String p = Registries.ITEM.getId(offSt.getItem()).getPath();
-                if (p.contains("lantern") || p.contains("torch") || p.contains("campfire") || p.contains("glowstone") || p.contains("shroomlight") || p.contains("froglight") || p.equals("end_rod") || p.equals("blaze_rod")) {
-                    hPath = p;
-                    isMain = false;
-                }
+            if (hSpec == NO_HAND_LIGHT && !offSt.isEmpty()) {
+                hSpec = classifyHandItem(offSt.getItem());
+                isMain = false;
             }
-            if (!hPath.isEmpty()) {
-                float hr = 1.00f, hg = 0.56f, hb = 0.16f, hRad = 7.2f, hInt = 0.92f;
-                if (hPath.contains("soul_")) { hr = 0.16f; hg = 0.82f; hb = 1.00f; hRad = 6.6f; hInt = 0.88f; }
-                else if (hPath.equals("sea_lantern")) { hr = 0.58f; hg = 0.90f; hb = 1.00f; hRad = 7.0f; hInt = 0.82f; }
-                else if (hPath.equals("end_rod")) { hr = 0.94f; hg = 0.88f; hb = 1.00f; hRad = 6.2f; hInt = 0.78f; }
-
+            if (hSpec != NO_HAND_LIGHT) {
                 float rx = (float) Math.cos(yawRad);
                 float rz = (float) Math.sin(yawRad);
                 float side = isMain ? 0.26f : -0.26f;
@@ -388,11 +394,11 @@ public class OptimPostPass {
                 activePointLightPos[o]     = fx * 0.24f + rx * side;
                 activePointLightPos[o + 1] = -0.18f + fy * 0.16f;
                 activePointLightPos[o + 2] = fz * 0.24f + rz * side;
-                activePointLightPos[o + 3] = hRad;
-                activePointLightCol[o]     = hr;
-                activePointLightCol[o + 1] = hg;
-                activePointLightCol[o + 2] = hb;
-                activePointLightCol[o + 3] = hInt;
+                activePointLightPos[o + 3] = hSpec.radius;
+                activePointLightCol[o]     = hSpec.r;
+                activePointLightCol[o + 1] = hSpec.g;
+                activePointLightCol[o + 2] = hSpec.b;
+                activePointLightCol[o + 3] = hSpec.intensity;
                 activePointLightClearance[slot] = 0.42f;
                 activeHasHalo[slot]             = false;
                 activeHandLightIdx = slot;
@@ -581,14 +587,14 @@ public class OptimPostPass {
         Framebuffer mcFbo = mc.getFramebuffer();
         if (mcFbo == null) return;
 
-        int fullW = mcFbo.textureWidth;
-        int fullH = mcFbo.textureHeight;
-        int offscreenDepthTex = (standaloneDepthTex > 0) ? standaloneDepthTex : mcFbo.getDepthAttachment();
-        if (fullW < 16 || fullH < 16 || offscreenDepthTex <= 0) return;
-
         int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
         int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
+
+        int fullW = (prevViewport[2] >= 16) ? prevViewport[2] : mcFbo.textureWidth;
+        int fullH = (prevViewport[3] >= 16) ? prevViewport[3] : mcFbo.textureHeight;
+        int offscreenDepthTex = (standaloneDepthTex > 0) ? standaloneDepthTex : mcFbo.getDepthAttachment();
+        if (fullW < 16 || fullH < 16 || offscreenDepthTex <= 0) return;
 
         if (!ensureBuffers(fullW, fullH, prevDrawFbo, prevReadFbo)) {
             return;
@@ -602,7 +608,7 @@ public class OptimPostPass {
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevDrawFbo);
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, sceneCopyFbo);
         GL30.glBlitFramebuffer(
-            0, 0, fullW, fullH,
+            prevViewport[0], prevViewport[1], prevViewport[0] + fullW, prevViewport[1] + fullH,
             0, 0, fullW, fullH,
             GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST
         );
@@ -785,7 +791,7 @@ public class OptimPostPass {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, godrayTex);
         compositeShader.setUniform1i("uGodrayTex", 2);
         GL13.glActiveTexture(GL13.GL_TEXTURE3);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, (visCount > 0) ? standaloneDepthTex : 0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, offscreenDepthTex);
         compositeShader.setUniform1i("uSceneDepthTex", 3);
 
         compositeShader.setUniformMatrix4f("uInvProj", invProj);
