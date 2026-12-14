@@ -1,5 +1,6 @@
 package com.optim.shader.render;
 
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.world.ClientWorld;
 import org.joml.Vector3f;
 
@@ -30,7 +31,6 @@ public class SkySpectrumController {
     public boolean playCycle = false;
     public float timeNorm = 0.05f;        // 0.00 (Midday) .. 1.00 (Night)
     public float spectrumMood = 0.54f;    // 0.00 (Soft/Golden) .. 1.00 (Rich Pink/Magenta Breadth)
-    public float timeHours = 12.2f;       // Derived 0..24h display clock
     public float cloudCoverage = 0.58f;   // 0..1
     public float cloudSize = 1.10f;       // 0.60..1.80x
     public float crepuscularRays = 0.72f; // 0..1 (sky-only cloud-gap sunbeams)
@@ -42,7 +42,7 @@ public class SkySpectrumController {
     public int autoRerollCount = 0;
     public String activeRegimeName = "Fair Cumulus + Cirrus";
     public boolean testStormFront = false;
-    public int cloudResPreset = 1;        // 0 = 55%, 1 = 75%, 2 = 100%
+    public int cloudResPreset = 0;        // 0 = 55%, 1 = 75%, 2 = 100%
     public int terrainFxMode = 0;         // 0 = Cloud+AO+RT, 1 = Cloud Only, 2 = OFF
     public int waterMode = 0;             // 0 = Optim+SSR, 1 = Fast, 2 = Vanilla
     public int giMode = 1;                // 0 = OFF, 1 = SSGI ON
@@ -54,6 +54,15 @@ public class SkySpectrumController {
     public float cloudSeedHash = 0.0f;
     public float windAngleDeg = 112.0f;
     private long lastObservedMcTime = Long.MIN_VALUE;
+    private ClientWorld lastTimeWorld = null;
+
+    public void onNonOverworldFrame() {
+        fogColorReady = false;
+        activeLightningFlash = 0.0f;
+        activeRainStrength = 0.0f;
+        lastObservedMcTime = Long.MIN_VALUE;
+        lastTimeWorld = null;
+    }
 
     public SkySpectrumController() {
         randomizeCloudLayout();
@@ -94,27 +103,12 @@ public class SkySpectrumController {
         spectrumRevision++;
     }
 
-    public String getWaterLabel() {
-        return switch (waterMode) {
-            case 1 -> "Fast";
-            case 2 -> "Vanilla";
-            default -> "Optim+SSR";
-        };
-    }
-
-    public String getTerrainFxLabel() {
-        return switch (terrainFxMode) {
-            case 1 -> "Cloud";
-            case 2 -> "OFF";
-            default -> "Full";
-        };
-    }
 
     public float getCloudResScale() {
         return switch (cloudResPreset) {
             case 1 -> 0.75f;
             case 2 -> 1.00f;
-            default -> 0.55f;
+            default -> 0.50f;
         };
     }
 
@@ -122,7 +116,7 @@ public class SkySpectrumController {
         return switch (cloudResPreset) {
             case 1 -> "75%";
             case 2 -> "100%";
-            default -> "55%";
+            default -> "50%";
         };
     }
 
@@ -141,12 +135,13 @@ public class SkySpectrumController {
     public final Vector3f activeFogColor = new Vector3f(0.55f, 0.72f, 0.90f);
     public final Vector3f activeUnderwaterFogColor = new Vector3f(0.11f, 0.28f, 0.34f);
     public final Vector3f activeNetherFogColor = new Vector3f(0.24f, 0.04f, 0.04f);
-    public boolean netherFogReady = false;
     public boolean fogColorReady = false;
     public float activeNightFactor = 0.0f;
     public float activeTwilightDark = 0.0f;
     public float activeSunsetFactor = 0.0f;
     public float activeDuskFactor = 0.0f;
+    public float activeLightningFlash = 0.0f;
+    public float activeRainStrength = 0.0f;
 
     private static float clamp01(float v) {
         return Math.max(0.0f, Math.min(1.0f, v));
@@ -369,13 +364,22 @@ public class SkySpectrumController {
     public void apply(CloudUniforms u, ClientWorld world) {
         long now = System.nanoTime();
         if (playCycle) {
-            float dt = (lastPlayNanos == 0L) ? 0.016f : Math.min((now - lastPlayNanos) * 1e-9f, 0.1f);
-            timeNorm = (timeNorm + dt * 0.022f) % 1.0f;
-            syncWorldTime = false;
+            MinecraftClient mc = MinecraftClient.getInstance();
+            if (mc == null || !mc.isPaused()) {
+                float dt = (lastPlayNanos == 0L) ? 0.016f : Math.min((now - lastPlayNanos) * 1e-9f, 0.1f);
+                float prevNorm = timeNorm;
+                timeNorm = (timeNorm + dt * 0.022f) % 1.0f;
+                if (prevNorm > 0.85f && timeNorm < 0.15f) spectrumRevision++;
+                syncWorldTime = false;
+            }
         }
         lastPlayNanos = now;
 
         // If player runs /time set or sleeps in a bed, automatically re-sync to vanilla cycle
+        if (world != lastTimeWorld) {
+            lastTimeWorld = world;
+            lastObservedMcTime = Long.MIN_VALUE;
+        }
         if (world != null) {
             long rawTod = world.getTimeOfDay();
             if (lastObservedMcTime != Long.MIN_VALUE && !syncWorldTime && !playCycle) {
@@ -398,7 +402,6 @@ public class SkySpectrumController {
             u.moonPhase = world.getMoonPhase();
 
             if (syncWorldTime) {
-                timeHours = ((mcTicks / 1000.0f) + 6.0f) % 24.0f;
                 double ang = (mcTicks / 24000.0) * Math.PI * 2.0;
                 sunY = (float) Math.sin(ang);
                 sunX = (float) Math.cos(ang);
@@ -443,7 +446,6 @@ public class SkySpectrumController {
                 double rad = Math.toRadians(elevDeg);
                 sunY = (float) Math.sin(rad);
                 sunX = -(float) Math.cos(rad);
-                timeHours = (12.0f + tWedge * 10.5f) % 24.0f;
             }
         } else {
             u.mcVanillaNight = 0.0f;
@@ -452,7 +454,6 @@ public class SkySpectrumController {
             double rad = Math.toRadians(68.0f - tWedge * 100.0f);
             sunY = (float) Math.sin(rad);
             sunX = -(float) Math.cos(rad);
-            timeHours = (12.0f + tWedge * 10.5f) % 24.0f;
         }
 
         // Factor curves aligned to the 7-stop wedge (for clouds, water, terrain IBL & godrays)

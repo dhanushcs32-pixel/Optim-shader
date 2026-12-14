@@ -3,8 +3,10 @@ package com.optim.shader.mixin;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.optim.shader.OptimShaderClient;
 import com.optim.shader.render.SkySpectrumController;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.LightmapTextureManager;
 import net.minecraft.client.render.WorldRenderer;
+import net.minecraft.world.World;
 import net.minecraft.client.util.math.MatrixStack;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
@@ -41,6 +43,8 @@ public class WorldRendererMixin {
         double cameraZ,
         CallbackInfo ci
     ) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc == null || mc.world == null || mc.world.getRegistryKey() != World.OVERWORLD) return;
         SkySpectrumController spec = OptimShaderClient.SPECTRUM;
         if (spec == null || !spec.fogColorReady) return;
 
@@ -56,11 +60,11 @@ public class WorldRendererMixin {
 
         // Smoothly dim raindrops into soft moonlit blue-slate at dusk & night
         float dim = 1.0f - 0.74f * dark;
-        r = r * dim * (1.0f - 0.18f * nf);
-        g = g * dim * (1.0f - 0.06f * nf);
-        b = b * dim * (1.0f + 0.16f * nf);
-        float alpha = 0.72f - 0.24f * dark;
-
+        float lf = spec.activeLightningFlash;
+        r = Math.min(1.0f, r * dim * (1.0f - 0.18f * nf) + lf * 0.55f);
+        g = Math.min(1.0f, g * dim * (1.0f - 0.06f * nf) + lf * 0.62f);
+        b = Math.min(1.0f, b * dim * (1.0f + 0.16f * nf) + lf * 0.78f);
+        float alpha = Math.min(0.88f, (0.72f - 0.24f * dark) + lf * 0.18f);
         RenderSystem.setShaderColor(r, g, b, alpha);
     }
 

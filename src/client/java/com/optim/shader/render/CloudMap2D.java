@@ -110,4 +110,11 @@ public class CloudMap2D {
         GL13.glActiveTexture(GL13.GL_TEXTURE0 + unit);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, textureId);
     }
+
+    public void destroy() {
+        if (textureId != 0) { GL11.glDeleteTextures(textureId); textureId = 0; }
+        ByteBuffer px = prePixels;
+        prePixels = null;
+        if (px != null) STBImage.stbi_image_free(px);
+    }
 }

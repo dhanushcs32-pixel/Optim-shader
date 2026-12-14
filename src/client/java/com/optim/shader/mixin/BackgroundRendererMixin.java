@@ -1,8 +1,8 @@
 package com.optim.shader.mixin;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.optim.shader.OptimShaderClient;
 import com.optim.shader.render.SkySpectrumController;
-import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.block.enums.CameraSubmersionType;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.BackgroundRenderer;
@@ -17,15 +17,18 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/**
- * Synchronizes Overworld horizon/underwater fog, captures biome-interpolated Nether fog,
- * and disables atmospheric/boss-bar fog in the vacuum of the End dimension.
- */
 @Mixin(BackgroundRenderer.class)
 public class BackgroundRendererMixin {
     @Shadow private static float red;
     @Shadow private static float green;
     @Shadow private static float blue;
+
+    private static boolean optimshader$hasVisionImpairment(Camera camera) {
+        if (camera != null && camera.getFocusedEntity() instanceof LivingEntity living) {
+            return living.hasStatusEffect(StatusEffects.BLINDNESS) || living.hasStatusEffect(StatusEffects.DARKNESS);
+        }
+        return false;
+    }
 
     @Inject(method = "render", at = @At("TAIL"))
     private static void optimshader$syncTerrainFog(
@@ -36,15 +39,16 @@ public class BackgroundRendererMixin {
         if (spec == null) return;
 
         if (world.getRegistryKey() == World.NETHER) {
+            spec.onNonOverworldFrame();
             if (camera.getSubmersionType() == CameraSubmersionType.NONE) {
                 spec.activeNetherFogColor.set(red, green, blue);
-                spec.netherFogReady = true;
             }
             return;
         }
 
         if (world.getRegistryKey() == World.END) {
-            if (camera.getSubmersionType() == CameraSubmersionType.NONE) {
+            spec.onNonOverworldFrame();
+            if (camera.getSubmersionType() == CameraSubmersionType.NONE && !optimshader$hasVisionImpairment(camera)) {
                 red   = 0.005f;
                 green = 0.008f;
                 blue  = 0.015f;
@@ -52,10 +56,8 @@ public class BackgroundRendererMixin {
             }
             return;
         }
-
         if (world.getRegistryKey() != World.OVERWORLD) return;
-        if (!spec.fogColorReady) return;
-
+        if (!spec.fogColorReady || optimshader$hasVisionImpairment(camera)) return;
         CameraSubmersionType submersion = camera.getSubmersionType();
         if (submersion == CameraSubmersionType.WATER) {
             red   = spec.activeUnderwaterFogColor.x;
@@ -85,7 +87,6 @@ public class BackgroundRendererMixin {
                 return;
             }
         }
-        // Outer space is a vacuum: override vanilla End / Ender Dragon thickFog (12..96 blocks)
         RenderSystem.setShaderFogStart(10000.0f);
         RenderSystem.setShaderFogEnd(20000.0f);
     }

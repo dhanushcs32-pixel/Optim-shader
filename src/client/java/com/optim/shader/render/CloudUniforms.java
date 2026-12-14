@@ -33,7 +33,6 @@ public class CloudUniforms {
     public float cloudDensity = 0.055f;
     public float cloudWindSpeed = 6.5f;
     public int cloudGenus = SkySpectrumController.GENUS_AUTO;
-
     public final Vector3f heroScaleMeters = new Vector3f(289.75f, 151.52f, 420.0f);
     public float heroDensityBase = 0.16f;
     public float heroCellSize = 960.0f;
@@ -59,6 +58,11 @@ public class CloudUniforms {
     public float rainMorph = 0.0f;
     public float mcVanillaNight = 0.0f;
     public float terrainWetness = 0.0f;
+    public float stratusMist = 0.0f;
+    public float lightningFlash = 0.0f;
+    public float lightningBoltVis = 0.0f;
+    public float lightningSeed = 0.0f;
+    public final Vector3f lightningDir = new Vector3f(0.0f, 0.34f, -0.94f).normalize();
 
     private final Vector3f sunLin = new Vector3f();
     private final Vector3f ambientLin = new Vector3f();
@@ -86,6 +90,9 @@ public class CloudUniforms {
         rainMorph = 0.0f;
         mcVanillaNight = 0.0f;
         terrainWetness = 0.0f;
+        stratusMist = 0.0f;
+        lightningFlash = 0.0f;
+        lightningBoltVis = 0.0f;
     }
 
     private static float clamp01(float v) { return Math.max(0.0f, Math.min(1.0f, v)); }
@@ -100,14 +107,14 @@ public class CloudUniforms {
         float stormAmt = Math.max(stormDarken, rainMorph);
         float kFall = lerp(0.048f, 0.026f, stormAmt);
         float y0 = Math.max(camY - (seaLevel + 5.0f), -8.0f);
-        float valleySigma = (0.0020f + 0.0032f * sunsetFactor + 0.0072f * stormAmt + 0.0014f * nightFactor) * (0.45f + 0.85f * hazeAmp);
+        float valleySigma = (0.0018f + 0.0014f * sunsetFactor + 0.0068f * stormAmt + 0.0012f * nightFactor) * (0.42f + 0.72f * hazeAmp);
         float valleyBase = valleySigma * (float) Math.exp(-kFall * y0);
-        float valleyMax = lerp(0.58f, 0.80f, stormAmt);
-
-        float sunVis = smoothstep(-0.08f, 0.14f, sunDir.y) * (1.0f - nightFactor * 0.96f) * (1.0f - stormAmt * 0.84f);
-        float mieExp = lerp(4.6f, 2.2f, sunsetFactor);
-        float mieSigma = lerp(0.0036f, 0.0072f, sunsetFactor) * (0.45f + 0.75f * hazeAmp);
-        float mieMax = lerp(0.46f, 0.68f, sunsetFactor);
+        float valleyMax = lerp(0.46f, 0.76f, stormAmt);
+        float sunVis = smoothstep(-0.08f, 0.14f, sunDir.y) * (1.0f - nightFactor * 0.96f) * (1.0f - smoothstep(0.08f, 0.72f, stormAmt)) * (1.0f - stratusMist * 0.82f);
+        float mieExp = lerp(4.6f, 3.0f, sunsetFactor);
+        float highCamAtten = (float) Math.exp(-Math.max(camY - 72.0f, 0.0f) * 0.016f);
+        float mieSigma = lerp(0.0024f, 0.0034f, sunsetFactor) * (0.42f + 0.65f * hazeAmp) * (0.45f + 0.55f * highCamAtten);
+        float mieMax = lerp(0.28f, 0.36f, sunsetFactor);
 
         hazeParams0Buf[0] = kFall;   hazeParams0Buf[1] = valleyBase; hazeParams0Buf[2] = valleyMax; hazeParams0Buf[3] = hazeAmp;
         hazeParams1Buf[0] = mieExp;  hazeParams1Buf[1] = mieSigma;   hazeParams1Buf[2] = sunVis;    hazeParams1Buf[3] = mieMax;
@@ -131,13 +138,20 @@ public class CloudUniforms {
             toLinear(sunColor.z)
         );
 
-        ambientLin.set(
-            toLinear(skyZenith.x * 0.68f + skyMid.x * 0.32f),
-            toLinear(skyZenith.y * 0.68f + skyMid.y * 0.32f),
-            toLinear(skyZenith.z * 0.68f + skyMid.z * 0.32f)
-        );
-
         float stormAmt = Math.max(stormDarken, rainMorph);
+        float warmLift = Math.max(sunsetFactor, duskFactor * 0.85f) * (1.0f - nightFactor * 0.85f) * (1.0f - stormAmt * 0.70f);
+        float ambR = skyZenith.x * 0.56f + skyMid.x * 0.30f + skyHorizon.x * 0.14f;
+        float ambG = skyZenith.y * 0.56f + skyMid.y * 0.30f + skyHorizon.y * 0.14f;
+        float ambB = skyZenith.z * 0.56f + skyMid.z * 0.30f + skyHorizon.z * 0.14f;
+        ambR = lerp(ambR, skyHorizonWarm.x * 0.58f + skyMid.x * 0.42f, warmLift * 0.55f);
+        ambG = lerp(ambG, skyHorizonWarm.y * 0.52f + skyMid.y * 0.48f, warmLift * 0.50f);
+        ambB = lerp(ambB, skyHorizonWarm.z * 0.48f + skyMid.z * 0.52f, warmLift * 0.46f);
+        if (lightningFlash > 0.005f) {
+            ambR = clamp01(ambR + lightningFlash * 0.38f);
+            ambG = clamp01(ambG + lightningFlash * 0.44f);
+            ambB = clamp01(ambB + lightningFlash * 0.58f);
+        }
+        ambientLin.set(toLinear(ambR), toLinear(ambG), toLinear(ambB));
         float hx = toLinear(skyHorizon.x), hy = toLinear(skyHorizon.y), hz = toLinear(skyHorizon.z);
         float wx = toLinear(skyHorizonWarm.x), wy = toLinear(skyHorizonWarm.y), wz = toLinear(skyHorizonWarm.z);
 
@@ -148,9 +162,18 @@ public class CloudUniforms {
         vg = lerp(vg, 0.15f, duskFactor * 0.65f);
         vb = lerp(vb, 0.30f, duskFactor * 0.65f);
         float sNight = 1.0f - nightFactor * 0.88f;
-        vr = lerp(vr, 0.11f * sNight, stormAmt * 0.85f);
-        vg = lerp(vg, 0.13f * sNight, stormAmt * 0.85f);
-        vb = lerp(vb, 0.17f * sNight, stormAmt * 0.85f);
+        float sNightLin = sNight * sNight;
+        float sWarm = Math.max(sunsetFactor, duskFactor) * (1.0f - nightFactor * 0.90f);
+        float sLerp = smoothstep(0.0f, 0.74f, stormAmt);
+        vr = lerp(vr, (0.044f + 0.022f * sWarm) * sNightLin, sLerp);
+        vg = lerp(vg, (0.065f + 0.004f * sWarm) * sNightLin, sLerp);
+        vb = lerp(vb, (0.114f + 0.010f * duskFactor * (1.0f - nightFactor * 0.90f)) * sNightLin, sLerp);
+        if (stratusMist > 0.01f) {
+            float mW = stratusMist * 0.70f * (1.0f - sLerp);
+            vr = lerp(vr, 0.36f * sNightLin, mW);
+            vg = lerp(vg, 0.42f * sNightLin, mW);
+            vb = lerp(vb, 0.50f * sNightLin, mW);
+        }
         float twMul = lerp(1.0f, 0.52f, twilightDark * (1.0f - nightFactor * 0.70f));
         hazeValleyLin.set(
             lerp(vr * twMul, 0.012f, nightFactor * 0.92f),
@@ -158,13 +181,17 @@ public class CloudUniforms {
             lerp(vb * twMul, 0.040f, nightFactor * 0.92f)
         );
 
-        float mr = lerp(lerp(wx, sunLin.x, 0.45f), 1.18f, sunsetFactor * 0.75f);
-        float mg = lerp(lerp(wy, sunLin.y, 0.45f), 0.60f, sunsetFactor * 0.75f);
-        float mb = lerp(lerp(wz, sunLin.z, 0.45f), 0.26f, sunsetFactor * 0.75f);
+        float mr = lerp(lerp(wx, sunLin.x, 0.40f), 0.76f, sunsetFactor * 0.62f);
+        float mg = lerp(lerp(wy, sunLin.y, 0.40f), 0.40f, sunsetFactor * 0.62f);
+        float mb = lerp(lerp(wz, sunLin.z, 0.40f), 0.19f, sunsetFactor * 0.62f);
+        float dmR = lerp(mr, 0.82f, duskFactor * 0.55f);
+        float dmG = lerp(mg, 0.34f, duskFactor * 0.55f);
+        float dmB = lerp(mb, 0.56f, duskFactor * 0.55f);
+        float stormMieKill = Math.max(smoothstep(0.08f, 0.76f, stormAmt), stratusMist * 0.86f);
         hazeMieLin.set(
-            lerp(mr, 0.82f, duskFactor * 0.55f),
-            lerp(mg, 0.34f, duskFactor * 0.55f),
-            lerp(mb, 0.56f, duskFactor * 0.55f)
+            lerp(dmR, hazeValleyLin.x, stormMieKill),
+            lerp(dmG, hazeValleyLin.y, stormMieKill),
+            lerp(dmB, hazeValleyLin.z, stormMieKill)
         );
 
         windOffsetX = elapsedSeconds * cloudWindSpeed * windDirX;
@@ -199,7 +226,6 @@ public class CloudUniforms {
         shader.setUniform3f("uCloudWind", windOffsetX, 0.0f, windOffsetZ);
         shader.setUniform1i("uCloudGenus", cloudGenus);
         shader.setUniform1f("uTime", timeSec);
-
         shader.setUniform3f("uCloudScaleMeters", heroScaleMeters.x, heroScaleMeters.y, heroScaleMeters.z);
         shader.setUniform1f("uCloudDensityMult", heroDensityBase * (cloudDensity / 0.055f));
         float cSz = Math.max(0.6f, Math.min(1.8f, cloudSizeMult));

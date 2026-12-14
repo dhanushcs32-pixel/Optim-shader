@@ -23,6 +23,18 @@ public class SkySpectrumScreen extends Screen {
 
     private FloatSlider timeSlider;
     private FloatSlider moodSlider;
+    private ButtonWidget playBtn;
+    private ButtonWidget syncBtn;
+    private ButtonWidget genusBtn;
+
+    private void syncToggleLabels() {
+        if (playBtn != null) playBtn.setMessage(Text.literal(controller.playCycle ? "Pause" : "Play"));
+        if (syncBtn != null) syncBtn.setMessage(Text.literal("Sync:" + (controller.syncWorldTime ? "ON" : "OFF")));
+        if (genusBtn != null) {
+            String[] names = SkySpectrumController.GENUS_NAMES;
+            genusBtn.setMessage(Text.literal(names[controller.cloudGenus % names.length]));
+        }
+    }
     private static final int FUNNEL_COLS = 58;
     private static final int FUNNEL_ROWS = 14;
     private static int[] cachedFunnelLut = null;
@@ -47,11 +59,11 @@ public class SkySpectrumScreen extends Screen {
         // Top Header Action Buttons: [Play] [Reroll] [Rnd]
         int playW = 46, rerollW = 48, rndW = 30;
         int bx = cardX + cardW - pad - (playW + rerollW + rndW + 6);
-        addDrawableChild(ButtonWidget.builder(
+        playBtn = addDrawableChild(ButtonWidget.builder(
             Text.literal(controller.playCycle ? "Pause" : "Play"),
             btn -> {
                 controller.togglePlayCycle();
-                btn.setMessage(Text.literal(controller.playCycle ? "Pause" : "Play"));
+                syncToggleLabels();
             }
         ).dimensions(bx, y - 2, playW, 15).build());
         addDrawableChild(ButtonWidget.builder(
@@ -86,6 +98,7 @@ public class SkySpectrumScreen extends Screen {
                 controller.playCycle = false;
                 controller.timeNorm = (float) v;
                 controller.notifySpectrumEdited();
+                syncToggleLabels();
             }
         );
         addDrawableChild(timeSlider);
@@ -153,21 +166,21 @@ public class SkySpectrumScreen extends Screen {
         // Compact Engine Controls Row 1: Cloud Genus | Sync | Storm
         String[] names = SkySpectrumController.GENUS_NAMES;
         int gW = 126, syW = 50, stW = innerW - gW - syW - 6;
-        addDrawableChild(ButtonWidget.builder(
+        genusBtn = addDrawableChild(ButtonWidget.builder(
             Text.literal(names[controller.cloudGenus % names.length]),
             btn -> {
                 controller.cloudGenus = (controller.cloudGenus + 1) % names.length;
                 controller.notifySpectrumEdited();
-                btn.setMessage(Text.literal(names[controller.cloudGenus]));
+                syncToggleLabels();
             }
         ).dimensions(x, y, gW, 15).build());
-        addDrawableChild(ButtonWidget.builder(
+        syncBtn = addDrawableChild(ButtonWidget.builder(
             Text.literal("Sync:" + (controller.syncWorldTime ? "ON" : "OFF")),
             btn -> {
                 controller.syncWorldTime = !controller.syncWorldTime;
                 if (controller.syncWorldTime) controller.playCycle = false;
                 controller.notifySpectrumEdited();
-                btn.setMessage(Text.literal("Sync:" + (controller.syncWorldTime ? "ON" : "OFF")));
+                syncToggleLabels();
             }
         ).dimensions(x + gW + 3, y, syW, 15).build());
         addDrawableChild(ButtonWidget.builder(
@@ -175,6 +188,7 @@ public class SkySpectrumScreen extends Screen {
             btn -> {
                 controller.toggleTestStormFront();
                 btn.setMessage(Text.literal("Stm:" + (controller.testStormFront ? "ON" : "OFF")));
+                syncToggleLabels();
             }
         ).dimensions(x + gW + syW + 6, y, stW, 15).build());
         y += 17;
@@ -220,6 +234,7 @@ public class SkySpectrumScreen extends Screen {
 
         if (timeSlider != null) timeSlider.syncExternal(nx);
         if (moodSlider != null) moodSlider.syncExternal(ny);
+        syncToggleLabels();
     }
 
     @Override
@@ -310,7 +325,7 @@ public class SkySpectrumScreen extends Screen {
         context.fill(cx - r, cy - r, cx - r + 1, cy + r + 1, 0xFFFFFFFF);
         context.fill(cx + r, cy - r, cx + r + 1, cy + r + 1, 0xFFFFFFFF);
 
-        if (controller.playCycle && timeSlider != null) {
+        if ((controller.playCycle || controller.syncWorldTime) && timeSlider != null) {
             timeSlider.syncExternal(controller.timeNorm);
         }
 

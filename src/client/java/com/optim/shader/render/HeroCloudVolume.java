@@ -273,5 +273,9 @@ public class HeroCloudVolume {
     public void destroy() {
         if (textureId != 0) { GL11.glDeleteTextures(textureId); textureId = 0; }
         if (sdfTexId != 0)  { GL11.glDeleteTextures(sdfTexId);  sdfTexId = 0; }
+        ByteBuffer b = preBuf; preBuf = null;
+        if (b != null) MemoryUtil.memFree(b);
+        ByteBuffer s = preSdfBuf; preSdfBuf = null;
+        if (s != null) MemoryUtil.memFree(s);
     }
 }
