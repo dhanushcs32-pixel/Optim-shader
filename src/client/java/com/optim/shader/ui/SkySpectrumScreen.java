@@ -11,12 +11,13 @@ import java.util.function.DoubleConsumer;
 import java.util.function.Function;
 
 /**
- * Optim Real-Time 2D Funnel Sky Spectrum UI (K hotkey).
+ * Optim Shader Settings & Creative-Only 2D Funnel Sky Spectrum UI (K hotkey).
  * Pure ASCII labels for cross-platform UTF-8 build safety.
  */
 public class SkySpectrumScreen extends Screen {
     private final SkySpectrumController controller;
 
+    private boolean creativeMode = false;
     private int cardX, cardY, cardW, cardH;
     private int funX, funY, funW, funH;
     private boolean draggingFunnel = false;
@@ -35,28 +36,69 @@ public class SkySpectrumScreen extends Screen {
             genusBtn.setMessage(Text.literal(names[controller.cloudGenus % names.length]));
         }
     }
+
     private static final int FUNNEL_COLS = 58;
     private static final int FUNNEL_ROWS = 14;
     private static int[] cachedFunnelLut = null;
 
     public SkySpectrumScreen(SkySpectrumController controller) {
-        super(Text.literal("Sky Spectrum (K)"));
+        super(Text.literal("Optim Shader (K)"));
         this.controller = controller;
     }
 
     @Override
     protected void init() {
+        creativeMode = SkySpectrumController.isCreativePlayer();
+        draggingFunnel = false;
+        timeSlider = null;
+        moodSlider = null;
+        playBtn = null;
+        syncBtn = null;
+        genusBtn = null;
+
         cardW = 248;
-        cardH = 266;
+        cardH = creativeMode ? 266 : 76;
         cardX = (this.width - cardW) / 2;
         cardY = Math.max(8, (this.height - cardH) / 2);
 
         int pad = 8;
         int x = cardX + pad;
         int innerW = cardW - pad * 2;
+
+        if (!creativeMode) {
+            int y = cardY + 34;
+            addDrawableChild(new FloatSlider(
+                x, y, innerW, 14,
+                controller.crepuscularRays,
+                v -> String.format("Crepuscular Rays         %.2f", v),
+                v -> controller.crepuscularRays = (float) v
+            ));
+            y += 18;
+
+            int eW = (innerW - 9) / 4;
+            int ex = x;
+            addDrawableChild(ButtonWidget.builder(
+                Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van"))),
+                btn -> { controller.cycleWaterMode(); btn.setMessage(Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van")))); }
+            ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
+            addDrawableChild(ButtonWidget.builder(
+                Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off"))),
+                btn -> { controller.cycleTerrainFx(); btn.setMessage(Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off")))); }
+            ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
+            addDrawableChild(ButtonWidget.builder(
+                Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF")),
+                btn -> { controller.cycleGiMode(); btn.setMessage(Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF"))); }
+            ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
+            addDrawableChild(ButtonWidget.builder(
+                Text.literal("Res:" + controller.getCloudResLabel()),
+                btn -> { controller.cycleCloudRes(); btn.setMessage(Text.literal("Res:" + controller.getCloudResLabel())); }
+            ).dimensions(ex, y, innerW - (ex - x), 15).build());
+            return;
+        }
+
         int y = cardY + 7;
 
-        // Top Header Action Buttons: [Play] [Reroll] [Rnd]
+        // Creative-only Top Header Action Buttons: [Play] [Reroll] [Rnd]
         int playW = 46, rerollW = 48, rndW = 30;
         int bx = cardX + cardW - pad - (playW + rerollW + rndW + 6);
         playBtn = addDrawableChild(ButtonWidget.builder(
@@ -109,8 +151,10 @@ public class SkySpectrumScreen extends Screen {
             controller.spectrumMood,
             v -> String.format("Spectrum Mood (Breadth)  %.2f", v),
             v -> {
+                controller.syncWorldTime = false;
                 controller.spectrumMood = (float) v;
                 controller.notifySpectrumEdited();
+                syncToggleLabels();
             }
         );
         addDrawableChild(moodSlider);
@@ -219,6 +263,7 @@ public class SkySpectrumScreen extends Screen {
     }
 
     private void scrubFunnel(double mouseX, double mouseY) {
+        if (!creativeMode) return;
         float nx = (float) Math.max(0.0, Math.min(1.0, (mouseX - funX) / Math.max(funW, 1)));
         float halfH = SkySpectrumController.funnelHalfHeight(nx);
         float relY = (float) ((mouseY - funY) / Math.max(funH, 1));
@@ -239,7 +284,7 @@ public class SkySpectrumScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        if (button == 0 && mouseX >= funX && mouseX <= funX + funW && mouseY >= funY && mouseY <= funY + funH) {
+        if (creativeMode && button == 0 && mouseX >= funX && mouseX <= funX + funW && mouseY >= funY && mouseY <= funY + funH) {
             draggingFunnel = true;
             scrubFunnel(mouseX, mouseY);
             return true;
@@ -249,7 +294,7 @@ public class SkySpectrumScreen extends Screen {
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY) {
-        if (draggingFunnel && button == 0) {
+        if (creativeMode && draggingFunnel && button == 0) {
             scrubFunnel(mouseX, mouseY);
             return true;
         }
@@ -269,9 +314,21 @@ public class SkySpectrumScreen extends Screen {
 
     @Override
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        if (SkySpectrumController.isCreativePlayer() != creativeMode) {
+            clearAndInit();
+            return;
+        }
+
         // Sleek dark floating Optim panel card
         context.fill(cardX - 1, cardY - 1, cardX + cardW + 1, cardY + cardH + 1, 0xCC2A3A52);
         context.fill(cardX, cardY, cardX + cardW, cardY + cardH, 0xE20C111A);
+
+        if (!creativeMode) {
+            context.drawTextWithShadow(this.textRenderer, Text.literal("Optim Shader Settings (K)"), cardX + 8, cardY + 8, 0xFFFFFF);
+            context.drawTextWithShadow(this.textRenderer, Text.literal("Creative unlocks Sky Picker & Reroll"), cardX + 8, cardY + 21, 0x8BA6C6);
+            super.render(context, mouseX, mouseY, delta);
+            return;
+        }
 
         // Title + Subtitle (Regime + Wind direction)
         context.drawTextWithShadow(this.textRenderer, Text.literal("Sky Spectrum (K)"), cardX + 8, cardY + 8, 0xFFFFFF);
@@ -313,6 +370,19 @@ public class SkySpectrumScreen extends Screen {
             }
         }
 
+        // Faint dotted preview of today's random path when synced to world time
+        if (controller.syncWorldTime) {
+            for (int i = 0; i <= 28; i++) {
+                float pxNorm = i / 28.0f;
+                float pHalf = SkySpectrumController.funnelHalfHeight(pxNorm);
+                float pMood = controller.sampleActivePathMood(pxNorm);
+                float pyNorm = (0.5f - pHalf) + pMood * (2.0f * pHalf);
+                int px = funX + (int) (pxNorm * (funW - 1));
+                int py = funY + (int) (pyNorm * (funH - 1));
+                context.fill(px, py, px + 2, py + 2, 0xAAFFFFFF);
+            }
+        }
+
         // White 2D Reticle Square positioned inside the funnel at (timeNorm, spectrumMood)
         float rxNorm = Math.max(0.0f, Math.min(1.0f, controller.timeNorm));
         float rHalf = SkySpectrumController.funnelHalfHeight(rxNorm);
@@ -327,6 +397,9 @@ public class SkySpectrumScreen extends Screen {
 
         if ((controller.playCycle || controller.syncWorldTime) && timeSlider != null) {
             timeSlider.syncExternal(controller.timeNorm);
+        }
+        if (controller.syncWorldTime && moodSlider != null) {
+            moodSlider.syncExternal(controller.spectrumMood);
         }
 
         super.render(context, mouseX, mouseY, delta);

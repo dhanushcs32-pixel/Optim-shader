@@ -93,10 +93,6 @@ public class RadianceWetPass {
         if (giBlurFbo != 0)  { GL30.glDeleteFramebuffers(giBlurFbo); giBlurFbo = 0; }
         if (giFinalTex != 0) { GL11.glDeleteTextures(giFinalTex); giFinalTex = 0; }
         if (giFinalFbo != 0) { GL30.glDeleteFramebuffers(giFinalFbo); giFinalFbo = 0; }
-        if (plRawTex != 0) { GL11.glDeleteTextures(plRawTex); plRawTex = 0; }
-        if (plRawFbo != 0) { GL30.glDeleteFramebuffers(plRawFbo); plRawFbo = 0; }
-        if (plBlurTex != 0) { GL11.glDeleteTextures(plBlurTex); plBlurTex = 0; }
-        if (plBlurFbo != 0) { GL30.glDeleteFramebuffers(plBlurFbo); plBlurFbo = 0; }
 
         for (int i = 0; i < 2; i++) {
             giHistTex[i] = GlUtils.createTex2D(GL30.GL_RGBA16F, GL11.GL_RGBA, GL30.GL_HALF_FLOAT, targetW, targetH, GL11.GL_LINEAR, GL12.GL_CLAMP_TO_EDGE);
@@ -179,6 +175,7 @@ public class RadianceWetPass {
                 int writeIdx = pingIdx;
                 int readIdx = 1 - pingIdx;
                 RenderSystem.disableDepthTest();
+                GpuPassProfiler.begin(GpuPassProfiler.Pass.GI);
 
                 GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, giHistFbo[writeIdx]);
                 GL11.glViewport(0, 0, giW, giH);
@@ -241,6 +238,7 @@ public class RadianceWetPass {
                 bilateralShader.setUniform2f("uBlurDir", 0.0f, 1.0f / giH);
                 GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
                 bilateralShader.unbind();
+                GpuPassProfiler.end();
 
                 pingIdx = 1 - pingIdx;
                 frameIndex++;
@@ -294,6 +292,7 @@ public class RadianceWetPass {
                 if (lightBoundsArr[2] > lightBoundsArr[0] && lightBoundsArr[3] > lightBoundsArr[1]
                         && ensurePointLightFbos(fullW, fullH, fc.prevDrawFbo, fc.prevReadFbo)) {
                     RenderSystem.disableDepthTest();
+                    GpuPassProfiler.begin(GpuPassProfiler.Pass.POINT_LIGHT);
                     GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, plRawFbo);
                     GL11.glViewport(0, 0, plW, plH);
                     GL13.glActiveTexture(GL13.GL_TEXTURE2); GL11.glBindTexture(GL11.GL_TEXTURE_2D, opaqueDepth);
@@ -341,6 +340,7 @@ public class RadianceWetPass {
                     pointLightBlurShader.setUniform4fv("uLightBounds", lightBoundsArr);
                     GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
                     pointLightBlurShader.unbind();
+                    GpuPassProfiler.end();
                     hasPointLightTex = true;
                 }
             }
@@ -445,7 +445,9 @@ public class RadianceWetPass {
             compositeShader.setUniform1f("uShadowSpan", terrainShadowPass.getShadowSpan());
             compositeShader.setUniform1f("uShadowRefY", terrainShadowPass.getShadowRefY());
 
+            GpuPassProfiler.begin(GpuPassProfiler.Pass.RADIANCE_COMP);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+            GpuPassProfiler.end();
             compositeShader.unbind();
             compositedLastFrame = true;
         } finally {

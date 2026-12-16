@@ -53,8 +53,42 @@ public class SkySpectrumController {
     public float cloudSeedZ = 0.0f;
     public float cloudSeedHash = 0.0f;
     public float windAngleDeg = 112.0f;
+    private long spectrumPathSeed = 0L;
+    private long activePathHalfDay = 0L;
     private long lastObservedMcTime = Long.MIN_VALUE;
     private ClientWorld lastTimeWorld = null;
+
+    public static boolean isCreativePlayer() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        return mc != null && mc.player != null && mc.player.isCreative();
+    }
+
+    private static float pathHash01(long key, long salt) {
+        long x = (key ^ (salt * 0x9E3779B97F4A7C15L)) + 0xBF58476D1CE4E5B9L;
+        x = (x ^ (x >>> 30)) * 0xBF58476D1CE4E5B9L;
+        x = (x ^ (x >>> 27)) * 0x94D049BB133111EBL;
+        x ^= (x >>> 31);
+        return ((x >>> 40) & 0xFFFFFFL) / 16777216.0f;
+    }
+
+    public float sampleActivePathMood(float tWedge) {
+        float t = clamp01(tWedge);
+        long k = activePathHalfDay ^ spectrumPathSeed;
+        float y0 = 0.16f + pathHash01(k, 1L) * 0.68f;
+        float y1 = 0.04f + pathHash01(k, 2L) * 0.92f;
+        float y2 = 0.04f + pathHash01(k, 3L) * 0.92f;
+        float y3 = 0.16f + pathHash01(k, 4L) * 0.68f;
+        if (t <= 0.42f) {
+            float u = smoothstep(0.0f, 0.42f, t);
+            return clamp01(y0 + (y1 - y0) * u);
+        } else if (t <= 0.70f) {
+            float u = smoothstep(0.42f, 0.70f, t);
+            return clamp01(y1 + (y2 - y1) * u);
+        } else {
+            float u = smoothstep(0.70f, 1.0f, t);
+            return clamp01(y2 + (y3 - y2) * u);
+        }
+    }
 
     public void onNonOverworldFrame() {
         fogColorReady = false;
@@ -75,6 +109,7 @@ public class SkySpectrumController {
         cloudSeedHash = rng.nextFloat() * 997.0f;
         windAngleDeg = rng.nextFloat() * 360.0f;
         cloudWindSpeed = 4.5f + rng.nextFloat() * 5.0f;
+        spectrumPathSeed = rng.nextLong();
         spectrumRevision++;
     }
     private long lastPlayNanos = 0L;
@@ -87,16 +122,18 @@ public class SkySpectrumController {
     public void cycleCloudRes()        { cloudResPreset = (cloudResPreset + 1) % 3; spectrumRevision++; }
 
     public void togglePlayCycle() {
+        if (!isCreativePlayer()) return;
         playCycle = !playCycle;
         if (playCycle) syncWorldTime = false;
         lastPlayNanos = System.nanoTime();
     }
 
     public void randomizeSpectrum() {
+        if (!isCreativePlayer()) return;
         syncWorldTime = false;
         playCycle = false;
         timeNorm = (float) Math.random();
-        spectrumMood = 0.15f + (float) Math.random() * 0.78f;
+        spectrumMood = 0.06f + (float) Math.random() * 0.88f;
         cloudCoverage = 0.25f + (float) Math.random() * 0.62f;
         cloudSize = 0.85f + (float) Math.random() * 0.65f;
         rerollAutoRegime();
@@ -121,12 +158,14 @@ public class SkySpectrumController {
     }
 
     public void rerollAutoRegime() {
+        if (!isCreativePlayer()) return;
         cloudGenus = GENUS_AUTO;
         autoRerollCount++;
         randomizeCloudLayout();
     }
 
     public void toggleTestStormFront() {
+        if (!isCreativePlayer()) return;
         cloudGenus = GENUS_AUTO;
         testStormFront = !testStormFront;
         spectrumRevision++;
@@ -182,6 +221,7 @@ public class SkySpectrumController {
         return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
     public void applyPreset(String preset) {
+        if (!isCreativePlayer()) return;
         syncWorldTime = false;
         playCycle = false;
         switch (preset) {
@@ -342,15 +382,15 @@ public class SkySpectrumController {
         if (Math.abs(frameBias) > 0.001f && wedgeWidth > 0.001f) {
             float amt = frameBias * wedgeWidth;
             if (amt > 0.0f) {
-                c.x = clamp01(c.x * (1.0f + 0.10f * amt));
-                c.y = clamp01(c.y * (1.0f - 0.16f * amt));
-                c.z = clamp01(c.z * (1.0f + 0.08f * amt));
+                c.x = clamp01(c.x * (1.0f + 0.13f * amt));
+                c.y = clamp01(c.y * (1.0f - 0.22f * amt));
+                c.z = clamp01(c.z * (1.0f + 0.14f * amt));
             } else {
                 float low = -amt;
                 float luma = c.x * 0.299f + c.y * 0.587f + c.z * 0.114f;
-                c.x = clamp01(c.x + (0.92f - c.x) * 0.14f * low);
-                c.y = clamp01(c.y + (0.76f - c.y) * 0.18f * low);
-                c.z = clamp01(c.z + (0.86f - c.z) * 0.16f * low + (luma - c.z) * 0.06f * low);
+                c.x = clamp01(c.x + (0.96f - c.x) * 0.16f * low);
+                c.y = clamp01(c.y + (0.80f - c.y) * 0.22f * low);
+                c.z = clamp01(c.z * (1.0f - 0.12f * low) + (luma - c.z) * 0.08f * low);
             }
         }
         float luma = c.x * 0.299f + c.y * 0.587f + c.z * 0.114f;
@@ -362,9 +402,21 @@ public class SkySpectrumController {
     }
 
     public void apply(CloudUniforms u, ClientWorld world) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        boolean creative = isCreativePlayer();
+        if (!creative) {
+            if (!syncWorldTime || playCycle || testStormFront || cloudGenus != GENUS_AUTO || wetMode != 0) {
+                syncWorldTime = true;
+                playCycle = false;
+                testStormFront = false;
+                cloudGenus = GENUS_AUTO;
+                wetMode = 0;
+                spectrumRevision++;
+            }
+        }
+
         long now = System.nanoTime();
-        if (playCycle) {
-            MinecraftClient mc = MinecraftClient.getInstance();
+        if (playCycle && creative) {
             if (mc == null || !mc.isPaused()) {
                 float dt = (lastPlayNanos == 0L) ? 0.016f : Math.min((now - lastPlayNanos) * 1e-9f, 0.1f);
                 float prevNorm = timeNorm;
@@ -396,40 +448,44 @@ public class SkySpectrumController {
         boolean isMorning = false;
 
         if (world != null) {
-            long mcTicks = Math.floorMod(world.getTimeOfDay(), 24000L);
-            float mcSunY = (float) Math.sin((mcTicks / 24000.0) * Math.PI * 2.0);
-            u.mcVanillaNight = clamp01(1.0f - smoothstep(-0.16f, 0.08f, mcSunY));
+            float tickDelta = (mc != null) ? mc.getRenderTickCounter().getTickDelta(false) : 0.0f;
+            float skyAngle = world.getSkyAngle(tickDelta);
+            double skyRad = skyAngle * Math.PI * 2.0;
+            float mcSunY = (float) Math.cos(skyRad);
+            u.mcVanillaNight = clamp01(1.0f - smoothstep(-0.22f, 0.06f, mcSunY));
             u.moonPhase = world.getMoonPhase();
+            activePathHalfDay = Math.floorDiv(world.getTimeOfDay() + 6000L, 12000L);
 
             if (syncWorldTime) {
-                double ang = (mcTicks / 24000.0) * Math.PI * 2.0;
-                sunY = (float) Math.sin(ang);
-                sunX = (float) Math.cos(ang);
-                isMorning = (mcTicks < 6000L || mcTicks >= 18000L);
+                sunY = mcSunY;
+                sunX = -(float) Math.sin(skyRad);
+                isMorning = (skyAngle >= 0.5f);
 
-                // Sweep across all 7 wedge stops: sun touches horizon at 0.49 and sets BEFORE pink stage (0.53+)
-                if (sunY >= 0.46f) {
+                // Sync spectrum strictly to vanilla sunset -> full night (~11980 to ~13750, sunY +0.22 -> -0.27)
+                if (sunY >= 0.22f) {
                     tWedge = 0.0f;
-                } else if (sunY >= 0.14f) {
-                    float f = (0.46f - sunY) / 0.32f;
-                    tWedge = f * 0.30f;
+                } else if (sunY >= 0.11f) {
+                    float f = (0.22f - sunY) / 0.11f;
+                    tWedge = f * 0.30f; // Sunset start (~11980) -> Golden Hour
                 } else if (sunY >= 0.0f) {
-                    float f = (0.14f - sunY) / 0.14f;
-                    tWedge = 0.30f + f * 0.19f; // Golden -> Fiery Burnt Orange (sun touches horizon at 0.49)
-                } else if (sunY >= -0.03f) {
-                    float f = (-sunY) / 0.03f;
-                    tWedge = 0.49f + f * 0.04f; // Sun sets cleanly below horizon before pink stage begins
+                    float f = (0.11f - sunY) / 0.11f;
+                    tWedge = 0.30f + f * 0.19f; // Golden -> Fiery Sunset (sun crosses horizon at 0.49)
+                } else if (sunY >= -0.035f) {
+                    float f = (-sunY) / 0.035f;
+                    tWedge = 0.49f + f * 0.04f; // Sun dips cleanly below horizon before pink stage
                 } else if (sunY >= -0.15f) {
-                    float f = (-0.03f - sunY) / 0.12f;
-                    tWedge = 0.53f + f * 0.22f; // Post-sunset Crimson-Pink / Magenta -> Royal Violet
-                } else if (sunY >= -0.25f) {
-                    float f = (-0.15f - sunY) / 0.10f;
-                    tWedge = 0.75f + f * 0.15f; // Deep Cobalt Blue Hour
+                    float f = (-0.035f - sunY) / 0.115f;
+                    tWedge = 0.53f + f * 0.23f; // Afterglow Crimson-Pink / Coral -> Violet Dusk
+                } else if (sunY >= -0.215f) {
+                    float f = (-0.15f - sunY) / 0.065f;
+                    tWedge = 0.76f + f * 0.12f; // Deep Cobalt Blue Hour
                 } else {
-                    float f = clamp01((-0.25f - sunY) / 0.12f);
-                    tWedge = 0.90f + f * 0.10f; // Obsidian Night
+                    float f = clamp01((-0.215f - sunY) / 0.055f);
+                    tWedge = 0.88f + f * 0.12f; // Full Vanilla Night at sunY <= -0.27 (~13750)
                 }
                 timeNorm = clamp01(tWedge);
+                mood = sampleActivePathMood(tWedge);
+                spectrumMood = mood;
             } else {
                 tWedge = clamp01(timeNorm);
                 // Manual wedge elevation: sun sets cleanly at 0.49..0.515, BEFORE the pink/magenta stage (0.53..0.68)

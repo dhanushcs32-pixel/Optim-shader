@@ -292,7 +292,9 @@ public class SkyRenderer {
                     if (isSubmerged) terrainShadowPass.compositeOntoTerrain();
                 }
                 frameCtx.restoreFboAndViewport();
+                GpuPassProfiler.begin(GpuPassProfiler.Pass.SKY_P1);
                 endSkyPass.render(frameCtx);
+                GpuPassProfiler.end();
                 GL13.glActiveTexture(GL13.GL_TEXTURE8);
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
                 return;
@@ -483,7 +485,9 @@ public class SkyRenderer {
             shader.setUniform1i("uHasSceneDepth", useSceneDepth ? 1 : 0);
             shader.setUniform1i("uRenderPass", 0);
             shader.setUniform3f("uViewportSize", (float) cloudW, (float) cloudH, 0.0f);
+            GpuPassProfiler.begin(GpuPassProfiler.Pass.CLOUDS_P0);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+            GpuPassProfiler.end();
             shader.unbind();
             GL13.glActiveTexture(GL13.GL_TEXTURE1);
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, dummy2D);
@@ -538,7 +542,9 @@ public class SkyRenderer {
                 lastWrittenCloudTex = 0;
                 hasPrevCloud = false;
             }
+            GpuPassProfiler.begin(GpuPassProfiler.Pass.SKY_P1);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+            GpuPassProfiler.end();
             shader.unbind();
 
             GL13.glActiveTexture(GL13.GL_TEXTURE10); GL11.glBindTexture(GL12.GL_TEXTURE_3D, 0);

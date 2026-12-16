@@ -358,6 +358,7 @@ public class OptimWaterPass {
             waterShader.setUniform1f("uDuskFactor", uniforms.duskFactor);
             waterShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
             waterShader.setUniform1i("uPointLightCount", OptimPostPass.activePointLightCount);
+            waterShader.setUniform1i("uHandLightIdx", OptimPostPass.activeHandLightIdx);
             if (OptimPostPass.activePointLightCount > 0) {
                 waterShader.setUniform4fv("uPointLightPos", OptimPostPass.activePointLightPos);
                 waterShader.setUniform4fv("uPointLightCol", OptimPostPass.activePointLightCol);

@@ -156,6 +156,8 @@ public class TerrainShadowPass {
 
         RenderSystem.disableDepthTest();
         RenderSystem.disableBlend();
+        GpuPassProfiler.begin(GpuPassProfiler.Pass.SHADOW_GTAO);
+        try {
 
         boolean cloudBakeDirty = (cloudBakeCooldown <= 0)
             || Float.isNaN(lastCloudBakeCx)
@@ -267,6 +269,9 @@ public class TerrainShadowPass {
         if (spectrum.terrainFxMode == 0) {
             runBilateralDenoise();
         }
+        } finally {
+            GpuPassProfiler.end();
+        }
         lastFxDimMode = 0;
         readyThisFrame = true;
     }
@@ -280,6 +285,8 @@ public class TerrainShadowPass {
 
         RenderSystem.disableDepthTest();
         RenderSystem.disableBlend();
+        GpuPassProfiler.begin(GpuPassProfiler.Pass.SHADOW_GTAO);
+        try {
 
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fxFbo);
         GL11.glViewport(0, 0, fxW, fxH);
@@ -303,6 +310,9 @@ public class TerrainShadowPass {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
 
         runBilateralDenoise();
+        } finally {
+            GpuPassProfiler.end();
+        }
         lastFxDimMode = isEnd ? 4 : 3;
         readyThisFrame = true;
     }

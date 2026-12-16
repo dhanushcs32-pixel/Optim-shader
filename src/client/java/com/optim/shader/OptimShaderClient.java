@@ -37,7 +37,9 @@ public class OptimShaderClient implements ClientModInitializer {
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (openMenuKey.wasPressed()) {
-                client.setScreen(new SkySpectrumScreen(SPECTRUM));
+                if (client.player != null && client.world != null) {
+                    client.setScreen(new SkySpectrumScreen(SPECTRUM));
+                }
             }
         });
 
