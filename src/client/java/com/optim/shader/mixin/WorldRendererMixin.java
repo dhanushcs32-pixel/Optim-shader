@@ -59,7 +59,13 @@ public class WorldRendererMixin {
         float b = 0.86f - 0.14f * sf + 0.02f * df;
 
         // Smoothly dim raindrops into soft moonlit blue-slate at dusk & night
-        float dim = 1.0f - 0.74f * dark;
+        float dim;
+        if (!spec.syncWorldTime) {
+            float manualDark = Math.max(dark - spec.activeVanillaNight * 0.85f, 0.0f);
+            dim = 1.0f - 0.74f * manualDark;
+        } else {
+            dim = 1.0f - 0.18f * dark;
+        }
         float lf = spec.activeLightningFlash;
         r = Math.min(1.0f, r * dim * (1.0f - 0.18f * nf) + lf * 0.55f);
         g = Math.min(1.0f, g * dim * (1.0f - 0.06f * nf) + lf * 0.62f);

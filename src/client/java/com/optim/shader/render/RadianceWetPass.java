@@ -144,7 +144,7 @@ public class RadianceWetPass {
         boolean doTerrainFx = terrainShadowPass.isReadyThisFrame();
         boolean doGi        = (spectrum.giMode != 0);
         boolean doWet       = (isOverworld && uniforms.terrainWetness > 0.015f);
-        boolean doNight     = (isOverworld && uniforms.manualSpectrum > 0.01f && Math.max(uniforms.nightFactor, uniforms.twilightDark) > 0.01f);
+        boolean doNight     = (isOverworld && uniforms.manualSpectrum > 0.01f && Math.max(Math.max(uniforms.nightFactor, uniforms.twilightDark), uniforms.mcVanillaNight) > 0.01f);
         boolean doHaze      = (isNether || isEnd || uniforms.hazeDensity > 0.005f);
         boolean doSheen     = (isOverworld && Math.max(uniforms.sunsetFactor, uniforms.duskFactor) > 0.02f && uniforms.nightFactor < 0.90f);
         boolean doCloud     = (isOverworld && cloudBufferTex > 0 && minCloudY < 500.0f);
@@ -311,6 +311,7 @@ public class RadianceWetPass {
                     pointLightShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
                     pointLightShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
                     pointLightShader.setUniform1f("uNightFactor", uniforms.nightFactor);
+                    pointLightShader.setUniform1f("uManualSpectrum", uniforms.manualSpectrum);
                     pointLightShader.setUniform1f("uMcVanillaNight", uniforms.mcVanillaNight);
                     pointLightShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
                     pointLightShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 64.0f));
@@ -414,8 +415,11 @@ public class RadianceWetPass {
             compositeShader.setUniform1i("uHandLightIdx", OptimPostPass.activeHandLightIdx);
             if (hasPointLightTex) {
                 compositeShader.setUniform4fv("uLightBounds", lightBoundsArr);
-                if (doNight) {
+                if (doNight || doWet) {
                     compositeShader.setUniform4fv("uPointLightPos", OptimPostPass.activePointLightPos);
+                }
+                if (doWet) {
+                    compositeShader.setUniform4fv("uPointLightCol", OptimPostPass.activePointLightCol);
                 }
             }
             float effHaze = (fc.camera.getSubmersionType() == CameraSubmersionType.NONE) ? uniforms.hazeDensity : 0.0f;

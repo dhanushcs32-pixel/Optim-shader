@@ -295,13 +295,13 @@ public class CloudWeatherSystem {
             }
             displayStatus = String.format("Rain Front %.1f km Away (%ds)", Math.max(0.0f, -frontLead / 1000.0f), ticksUntilRain / 20);
         } else {
-                if (frontStrength > 0.001f || rainMorph > 0.001f) {
-                    frontStrength = Math.max(0.0f, frontStrength - dt * 0.34f);
-                    rainMorph = Math.max(0.0f, rainMorph - dt * 0.42f);
-                    frontLead += dt * 360.0f;
+            frontThunder = 0.0f;
+            if (frontStrength > 0.001f || rainMorph > 0.001f) {
+                frontStrength = Math.max(0.0f, frontStrength - dt * 0.34f);
+                rainMorph = Math.max(0.0f, rainMorph - dt * 0.42f);
+                frontLead += dt * 360.0f;
                 if (frontStrength <= 0.001f && rainMorph <= 0.001f) {
                     frontLead = -14000.0f;
-                    frontThunder = 0.0f;
                 }
             }
         }

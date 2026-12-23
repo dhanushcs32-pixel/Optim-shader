@@ -134,12 +134,9 @@ public class SkySpectrumScreen extends Screen {
         timeSlider = new FloatSlider(
             x, y, innerW, 14,
             controller.timeNorm,
-            v -> String.format("Time (Midday -> Night)   %.2f", v),
+            v -> String.format("Time (Day -> Night)      %.2f", v),
             v -> {
-                controller.syncWorldTime = false;
-                controller.playCycle = false;
-                controller.timeNorm = (float) v;
-                controller.notifySpectrumEdited();
+                controller.scrubTimeNorm((float) v, true);
                 syncToggleLabels();
             }
         );
@@ -151,8 +148,9 @@ public class SkySpectrumScreen extends Screen {
             controller.spectrumMood,
             v -> String.format("Spectrum Mood (Breadth)  %.2f", v),
             v -> {
-                controller.syncWorldTime = false;
                 controller.spectrumMood = (float) v;
+                controller.customMood = true;
+                controller.playCycle = false;
                 controller.notifySpectrumEdited();
                 syncToggleLabels();
             }
@@ -222,7 +220,10 @@ public class SkySpectrumScreen extends Screen {
             Text.literal("Sync:" + (controller.syncWorldTime ? "ON" : "OFF")),
             btn -> {
                 controller.syncWorldTime = !controller.syncWorldTime;
-                if (controller.syncWorldTime) controller.playCycle = false;
+                if (controller.syncWorldTime) {
+                    controller.playCycle = false;
+                    controller.customMood = false;
+                }
                 controller.notifySpectrumEdited();
                 syncToggleLabels();
             }
@@ -271,11 +272,9 @@ public class SkySpectrumScreen extends Screen {
         float maxY = 0.5f + halfH;
         float ny = Math.max(0.0f, Math.min(1.0f, (relY - minY) / Math.max(maxY - minY, 1e-4f)));
 
-        controller.syncWorldTime = false;
-        controller.playCycle = false;
-        controller.timeNorm = nx;
         controller.spectrumMood = ny;
-        controller.notifySpectrumEdited();
+        controller.customMood = true;
+        controller.scrubTimeNorm(nx, true);
 
         if (timeSlider != null) timeSlider.syncExternal(nx);
         if (moodSlider != null) moodSlider.syncExternal(ny);
@@ -371,7 +370,7 @@ public class SkySpectrumScreen extends Screen {
         }
 
         // Faint dotted preview of today's random path when synced to world time
-        if (controller.syncWorldTime) {
+        if (controller.syncWorldTime && !controller.customMood) {
             for (int i = 0; i <= 28; i++) {
                 float pxNorm = i / 28.0f;
                 float pHalf = SkySpectrumController.funnelHalfHeight(pxNorm);
@@ -398,7 +397,7 @@ public class SkySpectrumScreen extends Screen {
         if ((controller.playCycle || controller.syncWorldTime) && timeSlider != null) {
             timeSlider.syncExternal(controller.timeNorm);
         }
-        if (controller.syncWorldTime && moodSlider != null) {
+        if (controller.syncWorldTime && !controller.customMood && moodSlider != null) {
             moodSlider.syncExternal(controller.spectrumMood);
         }
 

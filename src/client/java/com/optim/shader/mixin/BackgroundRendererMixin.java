@@ -57,6 +57,7 @@ public class BackgroundRendererMixin {
             return;
         }
         if (world.getRegistryKey() != World.OVERWORLD) return;
+        OptimShaderClient.prepareOverworldFog(world, camera, tickDelta);
         if (!spec.fogColorReady || optimshader$hasVisionImpairment(camera)) return;
         CameraSubmersionType submersion = camera.getSubmersionType();
         if (submersion == CameraSubmersionType.WATER) {

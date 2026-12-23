@@ -19,6 +19,12 @@ public class OptimShaderClient implements ClientModInitializer {
     private static final SkyRenderer SKY_RENDERER = new SkyRenderer(SPECTRUM);
     private static KeyBinding openMenuKey;
 
+    public static void prepareOverworldFog(ClientWorld world, net.minecraft.client.render.Camera camera, float tickDelta) {
+        if (world != null && world.getRegistryKey() == World.OVERWORLD) {
+            SKY_RENDERER.prepareOverworldFog(world, camera, tickDelta);
+        }
+    }
+
     private static boolean isSupportedWorld(ClientWorld world) {
         if (world == null) return false;
         var key = world.getRegistryKey();

@@ -197,7 +197,7 @@ public class EndSkyPass {
 
     private synchronized ExecutorService getDecodePool() {
         if (decodePool == null || decodePool.isShutdown()) {
-            int threads = Math.max(1, Math.min(3, Runtime.getRuntime().availableProcessors() / 2));
+            int threads = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() / 2));
             decodePool = Executors.newFixedThreadPool(threads, r -> {
                 Thread t = new Thread(r, "OptimShader-EndDecode");
                 t.setDaemon(true);

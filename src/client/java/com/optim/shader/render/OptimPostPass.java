@@ -99,6 +99,7 @@ public class OptimPostPass {
     private boolean hasPrevGodray = false;
     private float prevGodrayYaw = 0.0f;
     private float prevGodrayPitch = 0.0f;
+    private double prevGodrayX = 0.0, prevGodrayY = 0.0, prevGodrayZ = 0.0;
     private ClientWorld lastGodrayWorld = null;
     private int haloFbo = 0;
     private int haloTex = 0;
@@ -499,8 +500,9 @@ public class OptimPostPass {
                 emitCount++;
             }
         }
-        if (emitCount > MAX_PLACED_LIGHTS) {
-            for (int a = 0; a < MAX_PLACED_LIGHTS; a++) {
+        if (emitCount > 2) {
+            int sortLimit = Math.min(emitCount - 1, MAX_PLACED_LIGHTS);
+            for (int a = 0; a < sortLimit; a++) {
                 int best = a;
                 for (int b = a + 1; b < emitCount; b++) {
                     if (trEmitPriority[b] > trEmitPriority[best]) best = b;
@@ -510,7 +512,7 @@ public class OptimPostPass {
                     int ti = trEmitOrder[a]; trEmitOrder[a] = trEmitOrder[best]; trEmitOrder[best] = ti;
                 }
             }
-            emitCount = MAX_PLACED_LIGHTS;
+            if (emitCount > MAX_PLACED_LIGHTS) emitCount = MAX_PLACED_LIGHTS;
         }
 
         activePointLightCount = emitCount;
@@ -799,7 +801,7 @@ public class OptimPostPass {
         fc.viewProjNoTrans.transform(sunClip);
 
         float sunU = 0.5f, sunV = 0.5f, sunVis = 0.0f;
-        if (!isNether && !isEnd && !submerged && sunClip.w > 0.05f && uniforms.crepuscularRays > 0.01f && uniforms.nightFactor < 0.94f) {
+        if (!isNether && !isEnd && !submerged && sunClip.w > 0.05f && uniforms.crepuscularRays > 0.01f && uniforms.nightFactor < 0.94f && Math.max(uniforms.stormDarken, uniforms.rainMorph) < 0.85f) {
             sunU = (sunClip.x / sunClip.w) * 0.5f + 0.5f;
             sunV = (sunClip.y / sunClip.w) * 0.5f + 0.5f;
             float offX = Math.max(0.0f, Math.max(-sunU, sunU - 1.0f));
@@ -817,10 +819,13 @@ public class OptimPostPass {
         if (sunVis > 0.005f) {
             float curYaw = camera.getYaw();
             float curPitch = camera.getPitch();
+            Vec3d camP = camera.getPos();
             float dyaw = Math.abs(curYaw - prevGodrayYaw);
             if (dyaw > 180.0f) dyaw = 360.0f - dyaw;
             float rotDelta = dyaw + Math.abs(curPitch - prevGodrayPitch);
-            float tBlend = hasPrevGodray ? Math.max(0.28f, Math.min(0.90f, 0.28f + rotDelta * 0.14f)) : 1.0f;
+            double mdx = camP.x - prevGodrayX, mdy = camP.y - prevGodrayY, mdz = camP.z - prevGodrayZ;
+            float moveDelta = (float) Math.sqrt(mdx * mdx + mdy * mdy + mdz * mdz);
+            float tBlend = hasPrevGodray ? Math.max(0.28f, Math.min(0.95f, 0.28f + rotDelta * 0.14f + moveDelta * 1.4f)) : 1.0f;
 
             GpuPassProfiler.begin(GpuPassProfiler.Pass.POST_GODRAYS);
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, godrayFbo);
@@ -861,6 +866,9 @@ public class OptimPostPass {
             hasPrevGodray = true;
             prevGodrayYaw = curYaw;
             prevGodrayPitch = curPitch;
+            prevGodrayX = camP.x;
+            prevGodrayY = camP.y;
+            prevGodrayZ = camP.z;
             godrayStrength = uniforms.crepuscularRays * (0.38f + 0.46f * uniforms.sunsetFactor) * (1.0f - uniforms.stratusMist * 0.78f);
         } else {
             hasPrevGodray = false;

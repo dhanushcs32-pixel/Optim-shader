@@ -34,11 +34,14 @@ public class ParticleManagerMixin {
         float dark = Math.max(spec.activeNightFactor, spec.activeTwilightDark * 0.85f);
         float lf = spec.activeLightningFlash;
         if (!spec.syncWorldTime && dark > 0.02f) {
-            float dim = 1.0f - 0.76f * dark;
-            float r = dim * (1.0f - 0.16f * spec.activeNightFactor) + lf * 0.45f;
-            float g = dim * (1.0f - 0.08f * spec.activeNightFactor) + lf * 0.50f;
-            float b = dim * (1.0f + 0.08f * spec.activeNightFactor) + lf * 0.60f;
-            RenderSystem.setShaderColor(Math.min(1.0f, r), Math.min(1.0f, g), Math.min(1.0f, b), 1.0f);
+            float manualDark = Math.max(dark - spec.activeVanillaNight * 0.85f, 0.0f);
+            if (manualDark > 0.01f) {
+                float dim = 1.0f - 0.76f * manualDark;
+                float r = dim * (1.0f - 0.16f * spec.activeNightFactor) + lf * 0.45f;
+                float g = dim * (1.0f - 0.08f * spec.activeNightFactor) + lf * 0.50f;
+                float b = dim * (1.0f + 0.08f * spec.activeNightFactor) + lf * 0.60f;
+                RenderSystem.setShaderColor(Math.min(1.0f, r), Math.min(1.0f, g), Math.min(1.0f, b), 1.0f);
+            }
         } else if (spec.activeRainStrength > 0.10f && dark > 0.15f) {
             float rainDim = 1.0f - 0.36f * dark * Math.min(1.0f, spec.activeRainStrength);
             float lift = lf * 0.35f;

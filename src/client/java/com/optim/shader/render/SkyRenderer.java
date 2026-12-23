@@ -215,9 +215,10 @@ public class SkyRenderer {
         g += (0.89f - g) * dayHumid;
         b += (0.94f - b) * dayHumid;
         if (isStratus) {
-            float mR = 0.64f * (1.0f - nf * 0.88f);
-            float mG = 0.69f * (1.0f - nf * 0.88f);
-            float mB = 0.75f * (1.0f - nf * 0.84f);
+            float stTwi = 1.0f - 0.28f * td * (1.0f - nf * 0.70f);
+            float mR = 0.64f * (1.0f - nf * 0.88f) * stTwi;
+            float mG = 0.69f * (1.0f - nf * 0.88f) * stTwi;
+            float mB = 0.75f * (1.0f - nf * 0.84f) * stTwi;
             r += (mR - r) * 0.65f;
             g += (mG - g) * 0.65f;
             b += (mB - b) * 0.65f;
@@ -260,7 +261,77 @@ public class SkyRenderer {
         spectrum.activeTwilightDark = td;
         spectrum.activeSunsetFactor = sf;
         spectrum.activeDuskFactor = df;
+        spectrum.activeVanillaNight = uniforms.mcVanillaNight;
         spectrum.fogColorReady = true;
+    }
+
+    private boolean overworldStatePrepared = false;
+
+    public void prepareOverworldFog(ClientWorld world, net.minecraft.client.render.Camera camera, float tickDelta) {
+        if (world == null || camera == null) return;
+        net.minecraft.util.math.Vec3d p = camera.getPos();
+        updateOverworldState(world, (float) p.x, (float) p.y, (float) p.z, camera.getYaw(), tickDelta);
+        overworldStatePrepared = true;
+    }
+
+    private void updateOverworldState(ClientWorld world, float camX, float camY, float camZ, float camYaw, float tickDelta) {
+        MinecraftClient mcSess = MinecraftClient.getInstance();
+        Object session = (mcSess != null) ? mcSess.getNetworkHandler() : null;
+        if (session != lastSessionToken) {
+            lastSessionToken = session;
+            spectrum.randomizeCloudLayout();
+            hasPrevCloud = false;
+        }
+        spectrum.apply(uniforms, world);
+        weatherSystem.update(world, tickDelta, spectrum, camX, camY, camZ, camYaw);
+
+        float minCloudY = 9999.0f;
+        if (spectrum.cloudGenus == SkySpectrumController.GENUS_AUTO || spectrum.cloudGenus == 2) {
+            if (weatherSystem.lowGenus >= 0 && weatherSystem.lowGenus <= 5) {
+                minCloudY = Math.min(minCloudY, weatherSystem.lowAlt - 12.0f);
+            }
+            if (weatherSystem.frontStrength > 0.01f || weatherSystem.rainMorph > 0.01f) {
+                minCloudY = Math.min(minCloudY, 162.0f);
+            }
+            if (weatherSystem.supercellActive > 0.01f) {
+                minCloudY = Math.min(minCloudY, weatherSystem.supercellY);
+            }
+        } else if (spectrum.cloudGenus <= 5) {
+            minCloudY = spectrum.cloudAltLow - 12.0f;
+        } else {
+            minCloudY = 640.0f;
+        }
+        lastMinCloudY = minCloudY;
+
+        uniforms.lowGenus         = weatherSystem.lowGenus;
+        uniforms.lowAlt           = weatherSystem.lowAlt;
+        uniforms.lowCov           = weatherSystem.lowCov;
+        uniforms.midGenus         = weatherSystem.midGenus;
+        uniforms.midAlt           = weatherSystem.midAlt;
+        uniforms.midOp            = weatherSystem.midOp;
+        uniforms.highGenus        = weatherSystem.highGenus;
+        uniforms.highAlt          = weatherSystem.highAlt;
+        uniforms.highOp           = weatherSystem.highOp;
+        uniforms.stormDarken      = weatherSystem.stormDarken;
+        uniforms.frontLead        = weatherSystem.frontLead;
+        uniforms.frontStrength    = weatherSystem.frontStrength;
+        uniforms.frontThunder     = weatherSystem.frontThunder;
+        uniforms.rainMorph        = weatherSystem.rainMorph;
+        uniforms.terrainWetness   = weatherSystem.terrainWetness;
+        uniforms.lightningFlash   = weatherSystem.lightningFlash;
+        uniforms.lightningBoltVis = weatherSystem.lightningBoltVis;
+        uniforms.lightningSeed    = weatherSystem.lightningSeed;
+        uniforms.lightningDir.set(weatherSystem.lightningDirX, weatherSystem.lightningDirY, weatherSystem.lightningDirZ).normalize();
+        uniforms.supercellActive  = weatherSystem.supercellActive;
+        uniforms.supercellPos.set(weatherSystem.supercellX, weatherSystem.supercellY, weatherSystem.supercellZ);
+        uniforms.supercellVariant = weatherSystem.supercellVariant;
+        boolean isStratus = (spectrum.cloudGenus == 4)
+            || (spectrum.cloudGenus == SkySpectrumController.GENUS_AUTO
+                && weatherSystem.lowGenus == 4
+                && weatherSystem.frontStrength < 0.25f
+                && weatherSystem.rainMorph < 0.20f);
+        uniforms.stratusMist = isStratus ? 1.0f : 0.0f;
+        syncHorizonFog(isStratus);
     }
 
     private boolean isSceneDepthValid(int sceneDepthTex) {
@@ -280,6 +351,7 @@ public class SkyRenderer {
             boolean useSceneDepth = isSceneDepthValid(sceneDepthTex);
             boolean isSubmerged = (frameCtx.camera != null && frameCtx.camera.getSubmersionType() != net.minecraft.block.enums.CameraSubmersionType.NONE);
             if (frameCtx.isEnd) {
+                overworldStatePrepared = false;
                 lastOverworldCamX = Float.NaN;
                 uniforms.resetForNonOverworld();
                 spectrum.onNonOverworldFrame();
@@ -300,6 +372,7 @@ public class SkyRenderer {
                 return;
             }
             if (frameCtx.isNether) {
+                overworldStatePrepared = false;
                 lastOverworldCamX = Float.NaN;
                 uniforms.resetForNonOverworld();
                 spectrum.onNonOverworldFrame();
@@ -321,12 +394,6 @@ public class SkyRenderer {
                 lastWorld = frameCtx.world;
                 lastOverworldCamX = Float.NaN;
                 hasPrevCloud = false;
-                MinecraftClient mcSess = MinecraftClient.getInstance();
-                Object session = (mcSess != null) ? mcSess.getNetworkHandler() : null;
-                if (session != lastSessionToken) {
-                    lastSessionToken = session;
-                    spectrum.randomizeCloudLayout();
-                }
             }
             if (!Float.isNaN(lastOverworldCamX)) {
                 float tdx = frameCtx.camX - lastOverworldCamX;
@@ -344,65 +411,13 @@ public class SkyRenderer {
                 hasPrevCloud = false;
             }
 
-            spectrum.apply(uniforms, frameCtx.world);
-            weatherSystem.update(
-                frameCtx.world,
-                ctx.tickCounter().getTickDelta(false),
-                spectrum,
-                frameCtx.camX,
-                frameCtx.camY,
-                frameCtx.camZ,
-                frameCtx.camera.getYaw()
-            );
-
-            float minCloudY = 9999.0f;
-            if (spectrum.cloudGenus == SkySpectrumController.GENUS_AUTO || spectrum.cloudGenus == 2) {
-                if (weatherSystem.lowGenus >= 0 && weatherSystem.lowGenus <= 5) {
-                    minCloudY = Math.min(minCloudY, weatherSystem.lowAlt - 12.0f);
-                }
-                if (weatherSystem.frontStrength > 0.01f || weatherSystem.rainMorph > 0.01f) {
-                    minCloudY = Math.min(minCloudY, 162.0f);
-                }
-                if (weatherSystem.supercellActive > 0.01f) {
-                    minCloudY = Math.min(minCloudY, weatherSystem.supercellY);
-                }
-            } else if (spectrum.cloudGenus <= 5) {
-                minCloudY = spectrum.cloudAltLow - 12.0f;
-            } else {
-                minCloudY = 640.0f;
+            if (!overworldStatePrepared) {
+                float yaw = (frameCtx.camera != null) ? frameCtx.camera.getYaw() : 0.0f;
+                updateOverworldState(frameCtx.world, frameCtx.camX, frameCtx.camY, frameCtx.camZ, yaw, ctx.tickCounter().getTickDelta(false));
             }
-            lastMinCloudY = minCloudY;
-
-            uniforms.lowGenus         = weatherSystem.lowGenus;
-            uniforms.lowAlt           = weatherSystem.lowAlt;
-            uniforms.lowCov           = weatherSystem.lowCov;
-            uniforms.midGenus         = weatherSystem.midGenus;
-            uniforms.midAlt           = weatherSystem.midAlt;
-            uniforms.midOp            = weatherSystem.midOp;
-            uniforms.highGenus        = weatherSystem.highGenus;
-            uniforms.highAlt          = weatherSystem.highAlt;
-            uniforms.highOp           = weatherSystem.highOp;
-            uniforms.stormDarken      = weatherSystem.stormDarken;
-            uniforms.frontLead        = weatherSystem.frontLead;
-            uniforms.frontStrength    = weatherSystem.frontStrength;
-            uniforms.frontThunder     = weatherSystem.frontThunder;
-            uniforms.rainMorph        = weatherSystem.rainMorph;
-            uniforms.terrainWetness   = weatherSystem.terrainWetness;
-            uniforms.lightningFlash   = weatherSystem.lightningFlash;
-            uniforms.lightningBoltVis = weatherSystem.lightningBoltVis;
-            uniforms.lightningSeed    = weatherSystem.lightningSeed;
-            uniforms.lightningDir.set(weatherSystem.lightningDirX, weatherSystem.lightningDirY, weatherSystem.lightningDirZ).normalize();
-            uniforms.supercellActive  = weatherSystem.supercellActive;
-            uniforms.supercellPos.set(weatherSystem.supercellX, weatherSystem.supercellY, weatherSystem.supercellZ);
-            uniforms.supercellVariant = weatherSystem.supercellVariant;
-            boolean isStratus = (spectrum.cloudGenus == 4)
-                || (spectrum.cloudGenus == SkySpectrumController.GENUS_AUTO
-                    && weatherSystem.lowGenus == 4
-                    && weatherSystem.frontStrength < 0.25f
-                    && weatherSystem.rainMorph < 0.20f);
-            uniforms.stratusMist = isStratus ? 1.0f : 0.0f;
+            overworldStatePrepared = false;
+            float minCloudY = lastMinCloudY;
             uniforms.syncPrecompute(elapsedSec);
-            syncHorizonFog(isStratus);
 
             float resScale = spectrum.getCloudResScale();
             boolean useOffscreen = ensureCloudFbos(

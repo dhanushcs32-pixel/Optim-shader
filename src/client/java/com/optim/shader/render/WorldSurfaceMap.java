@@ -112,7 +112,7 @@ public final class WorldSurfaceMap {
         }
         {
             int y = Math.max(bottomY, mb);
-            for (int step = 0; step < 24 && y >= bottomY; step++) {
+            for (int step = 0; step < 128 && y >= bottomY; step++) {
                 mutablePos.set(wx, y, wz);
                 BlockState bs = chunk.getBlockState(mutablePos);
                 if (bs.isAir()) {
@@ -151,9 +151,22 @@ public final class WorldSurfaceMap {
 
             // Nearby underground cave lake / overhang pool scan (zero cost when section has no water)
             boolean underSolidRoof = (!hitFluid && solidTopY > bottomY + 1.0f && snapY < (int) solidTopY - 1);
-            boolean preferCaveWater = (scanWater && caveWaterMask != 0 && (underSolidRoof || snapY < mb - 8));
-            if (scanWater && caveWaterMask != 0 && (waterTopBlockY == Integer.MIN_VALUE || preferCaveWater)) {
-                int effMaxY = underSolidRoof ? Math.min(caveMaxY, (int) solidTopY - 2) : caveMaxY;
+            boolean belowSurfaceWater = false;
+            if (scanWater && waterTopBlockY != Integer.MIN_VALUE) {
+                int by0 = waterTopBlockY - 1;
+                int minScanY0 = Math.max(bottomY, waterTopBlockY - 48);
+                while (by0 >= minScanY0) {
+                    mutablePos.set(wx, by0, wz);
+                    if (!chunk.getFluidState(mutablePos).isIn(FluidTags.WATER)) break;
+                    by0--;
+                }
+                waterBotY = (by0 < minScanY0 && minScanY0 > bottomY) ? (float) bottomY : (float) (by0 + 1);
+                belowSurfaceWater = (waterBotY > bottomY && snapY < (int) waterBotY - 1);
+            }
+            if (scanWater && caveWaterMask != 0 && (waterTopBlockY == Integer.MIN_VALUE || underSolidRoof || belowSurfaceWater)) {
+                int effMaxY = underSolidRoof
+                    ? Math.min(caveMaxY, (int) solidTopY - 2)
+                    : (belowSurfaceWater ? Math.min(caveMaxY, (int) waterBotY - 2) : caveMaxY);
                 if (effMaxY >= caveMinY) {
                     ChunkSection[] secs = chunk.getSectionArray();
                     int lo = Math.max(0, caveMinSec - bottomSec);
@@ -178,6 +191,7 @@ public final class WorldSurfaceMap {
                     if (foundCaveY != Integer.MIN_VALUE) {
                         waterTopY = foundCaveTop;
                         waterTopBlockY = foundCaveY;
+                        waterBotY = DRY;
                     }
                 }
             }
@@ -190,7 +204,7 @@ public final class WorldSurfaceMap {
                     waterTopBlockY = seaLevel - 1;
                 }
             }
-            if (scanWater && waterTopBlockY != Integer.MIN_VALUE) {
+            if (scanWater && waterTopBlockY != Integer.MIN_VALUE && waterBotY <= -500.0f) {
                 int by = waterTopBlockY - 1;
                 int minScanY = Math.max(bottomY, waterTopBlockY - 48);
                 while (by >= minScanY) {

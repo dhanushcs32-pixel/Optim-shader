@@ -2,6 +2,10 @@ package com.optim.shader.render;
 
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.network.packet.s2c.play.WorldTimeUpdateS2CPacket;
+import net.minecraft.server.integrated.IntegratedServer;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.world.GameRules;
 import org.joml.Vector3f;
 
 /**
@@ -55,8 +59,95 @@ public class SkySpectrumController {
     public float windAngleDeg = 112.0f;
     private long spectrumPathSeed = 0L;
     private long activePathHalfDay = 0L;
+    public boolean customMood = false;
+    private float playTimeNorm = 0.0f;
+    private long lastRemoteCmdNanos = 0L;
     private long lastObservedMcTime = Long.MIN_VALUE;
     private ClientWorld lastTimeWorld = null;
+
+    private static float vanillaSunY(double tick) {
+        double d = (tick / 24000.0 - 0.25) % 1.0;
+        if (d < 0.0) d += 1.0;
+        double e = 0.5 - Math.cos(d * Math.PI) * 0.5;
+        double skyAngle = (d * 2.0 + e) / 3.0;
+        return (float) Math.cos(skyAngle * Math.PI * 2.0);
+    }
+
+    public static long timeNormToMcTick(float tNorm) {
+        float t = clamp01(tNorm);
+        if (t <= 0.002f) return 6000L;
+        if (t >= 0.995f) return 18000L;
+        float targetSunY;
+        if (t <= 0.30f) {
+            targetSunY = 0.22f - (t / 0.30f) * 0.11f;
+        } else if (t <= 0.49f) {
+            targetSunY = 0.11f - ((t - 0.30f) / 0.19f) * 0.11f;
+        } else if (t <= 0.53f) {
+            targetSunY = -((t - 0.49f) / 0.04f) * 0.035f;
+        } else if (t <= 0.76f) {
+            targetSunY = -0.035f - ((t - 0.53f) / 0.23f) * 0.115f;
+        } else if (t <= 0.88f) {
+            targetSunY = -0.15f - ((t - 0.76f) / 0.12f) * 0.065f;
+        } else {
+            targetSunY = -0.215f - ((t - 0.88f) / 0.12f) * 0.055f;
+        }
+        double lo = 11900.0, hi = 14000.0;
+        for (int i = 0; i < 16; i++) {
+            double mid = 0.5 * (lo + hi);
+            if (vanillaSunY(mid) > targetSunY) lo = mid; else hi = mid;
+        }
+        return Math.round(0.5 * (lo + hi));
+    }
+
+    public boolean setRealWorldTime(long targetTick, boolean allowRemoteCmd) {
+        if (!isCreativePlayer()) return false;
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc == null || mc.world == null) return false;
+        long normTick = Math.floorMod(targetTick, 24000L);
+        IntegratedServer server = mc.getServer();
+        if (server != null && !server.isStopped()) {
+            long curTod = Math.max(mc.world.getTimeOfDay(), 0L);
+            long dayBase = Math.floorDiv(curTod, 24000L) * 24000L;
+            long newTod = dayBase + normTick;
+            syncWorldTime = true;
+            if (newTod == lastObservedMcTime) return true;
+            lastObservedMcTime = newTod;
+            mc.world.setTimeOfDay(newTod);
+            server.execute(() -> {
+                if (server.isStopped()) return;
+                for (ServerWorld sw : server.getWorlds()) {
+                    sw.setTimeOfDay(newTod);
+                }
+                ServerWorld ow = server.getOverworld();
+                if (ow != null) {
+                    server.getPlayerManager().sendToAll(new WorldTimeUpdateS2CPacket(
+                        ow.getTime(), ow.getTimeOfDay(), ow.getGameRules().getBoolean(GameRules.DO_DAYLIGHT_CYCLE)
+                    ));
+                }
+            });
+            return true;
+        }
+        if (allowRemoteCmd && mc.getNetworkHandler() != null && mc.player != null && mc.player.hasPermissionLevel(2)) {
+            long now = System.nanoTime();
+            if (now - lastRemoteCmdNanos >= 200_000_000L) {
+                lastRemoteCmdNanos = now;
+                mc.getNetworkHandler().sendChatCommand("time set " + normTick);
+            }
+            syncWorldTime = true;
+            return true;
+        }
+        return false;
+    }
+
+    public void scrubTimeNorm(float newTimeNorm, boolean allowRemoteCmd) {
+        if (!isCreativePlayer()) return;
+        timeNorm = clamp01(newTimeNorm);
+        playCycle = false;
+        if (!setRealWorldTime(timeNormToMcTick(timeNorm), allowRemoteCmd)) {
+            syncWorldTime = false;
+        }
+        spectrumRevision++;
+    }
 
     public static boolean isCreativePlayer() {
         MinecraftClient mc = MinecraftClient.getInstance();
@@ -94,6 +185,7 @@ public class SkySpectrumController {
         fogColorReady = false;
         activeLightningFlash = 0.0f;
         activeRainStrength = 0.0f;
+        activeVanillaNight = 0.0f;
         lastObservedMcTime = Long.MIN_VALUE;
         lastTimeWorld = null;
     }
@@ -124,19 +216,22 @@ public class SkySpectrumController {
     public void togglePlayCycle() {
         if (!isCreativePlayer()) return;
         playCycle = !playCycle;
-        if (playCycle) syncWorldTime = false;
+        if (playCycle) playTimeNorm = timeNorm;
         lastPlayNanos = System.nanoTime();
     }
 
     public void randomizeSpectrum() {
         if (!isCreativePlayer()) return;
-        syncWorldTime = false;
         playCycle = false;
         timeNorm = (float) Math.random();
         spectrumMood = 0.06f + (float) Math.random() * 0.88f;
         cloudCoverage = 0.25f + (float) Math.random() * 0.62f;
         cloudSize = 0.85f + (float) Math.random() * 0.65f;
         rerollAutoRegime();
+        customMood = true;
+        if (!setRealWorldTime(timeNormToMcTick(timeNorm), true)) {
+            syncWorldTime = false;
+        }
         spectrumRevision++;
     }
 
@@ -160,6 +255,7 @@ public class SkySpectrumController {
     public void rerollAutoRegime() {
         if (!isCreativePlayer()) return;
         cloudGenus = GENUS_AUTO;
+        customMood = false;
         autoRerollCount++;
         randomizeCloudLayout();
     }
@@ -181,6 +277,7 @@ public class SkySpectrumController {
     public float activeDuskFactor = 0.0f;
     public float activeLightningFlash = 0.0f;
     public float activeRainStrength = 0.0f;
+    public float activeVanillaNight = 0.0f;
 
     private static float clamp01(float v) {
         return Math.max(0.0f, Math.min(1.0f, v));
@@ -222,11 +319,11 @@ public class SkySpectrumController {
     }
     public void applyPreset(String preset) {
         if (!isCreativePlayer()) return;
-        syncWorldTime = false;
         playCycle = false;
+        customMood = true;
         switch (preset) {
             case "hazy_day" -> {
-                timeNorm = 0.06f;
+                timeNorm = 0.00f;
                 spectrumMood = 0.42f;
                 cloudCoverage = 0.52f;
                 cloudSize = 1.10f;
@@ -235,13 +332,13 @@ public class SkySpectrumController {
                 cloudGenus = GENUS_AUTO;
             }
             case "overcast" -> {
-                timeNorm = 0.18f;
+                timeNorm = 0.00f;
                 spectrumMood = 0.35f;
                 cloudCoverage = 0.86f;
                 cloudSize = 1.25f;
                 crepuscularRays = 0.25f;
                 hazeDensity = 0.75f;
-                cloudGenus = 4; // Stratus overcast
+                cloudGenus = 4;
             }
             case "golden" -> {
                 timeNorm = 0.44f;
@@ -280,7 +377,7 @@ public class SkySpectrumController {
                 cloudGenus = GENUS_AUTO;
             }
             case "night" -> {
-                timeNorm = 0.98f;
+                timeNorm = 1.00f;
                 spectrumMood = 0.50f;
                 cloudCoverage = 0.42f;
                 cloudSize = 1.05f;
@@ -288,6 +385,9 @@ public class SkySpectrumController {
                 hazeDensity = 0.35f;
                 cloudGenus = GENUS_AUTO;
             }
+        }
+        if (!setRealWorldTime(timeNormToMcTick(timeNorm), true)) {
+            syncWorldTime = false;
         }
         spectrumRevision++;
     }
@@ -405,12 +505,21 @@ public class SkySpectrumController {
         MinecraftClient mc = MinecraftClient.getInstance();
         boolean creative = isCreativePlayer();
         if (!creative) {
-            if (!syncWorldTime || playCycle || testStormFront || cloudGenus != GENUS_AUTO || wetMode != 0) {
+            if (!syncWorldTime || playCycle || customMood || testStormFront || cloudGenus != GENUS_AUTO || wetMode != 0
+                    || Math.abs(cloudCoverage - 0.58f) > 1e-4f || Math.abs(cloudSize - 1.10f) > 1e-4f
+                    || Math.abs(hazeDensity - 0.52f) > 1e-4f || Math.abs(cloudAltLow - 192.0f) > 1e-4f
+                    || Math.abs(cloudDensity - 0.055f) > 1e-4f) {
                 syncWorldTime = true;
                 playCycle = false;
                 testStormFront = false;
                 cloudGenus = GENUS_AUTO;
                 wetMode = 0;
+                cloudCoverage = 0.58f;
+                cloudSize = 1.10f;
+                hazeDensity = 0.52f;
+                cloudAltLow = 192.0f;
+                cloudDensity = 0.055f;
+                customMood = false;
                 spectrumRevision++;
             }
         }
@@ -419,10 +528,13 @@ public class SkySpectrumController {
         if (playCycle && creative) {
             if (mc == null || !mc.isPaused()) {
                 float dt = (lastPlayNanos == 0L) ? 0.016f : Math.min((now - lastPlayNanos) * 1e-9f, 0.1f);
-                float prevNorm = timeNorm;
-                timeNorm = (timeNorm + dt * 0.022f) % 1.0f;
-                if (prevNorm > 0.85f && timeNorm < 0.15f) spectrumRevision++;
-                syncWorldTime = false;
+                float prevNorm = playTimeNorm;
+                playTimeNorm = (playTimeNorm + dt * 0.022f) % 1.0f;
+                timeNorm = playTimeNorm;
+                if (prevNorm > 0.85f && playTimeNorm < 0.15f) spectrumRevision++;
+                if (!setRealWorldTime(timeNormToMcTick(playTimeNorm), false)) {
+                    syncWorldTime = false;
+                }
             }
         }
         lastPlayNanos = now;
@@ -484,8 +596,10 @@ public class SkySpectrumController {
                     tWedge = 0.88f + f * 0.12f; // Full Vanilla Night at sunY <= -0.27 (~13750)
                 }
                 timeNorm = clamp01(tWedge);
-                mood = sampleActivePathMood(tWedge);
-                spectrumMood = mood;
+                if (!customMood) {
+                    mood = sampleActivePathMood(tWedge);
+                    spectrumMood = mood;
+                }
             } else {
                 tWedge = clamp01(timeNorm);
                 // Manual wedge elevation: sun sets cleanly at 0.49..0.515, BEFORE the pink/magenta stage (0.53..0.68)
@@ -553,7 +667,6 @@ public class SkySpectrumController {
         // Apply vertical "sky frame" Mood positioning + tasteful ACES-friendly saturation
         float wedgeWidth = smoothstep(0.14f, 0.44f, tWedge) * (1.0f - smoothstep(0.90f, 1.0f, tWedge));
         float frameBias  = (mood - 0.5f) * 2.0f * (1.0f - 0.45f * dusk);
-        if (isMorning) frameBias = Math.min(frameBias, -0.15f); // Fresher dawn tones in morning
         float satMult    = (0.94f + 0.14f * mood * wedgeWidth) - 0.06f * dusk;
 
         shapeSkyFrame(u.skyZenith,      frameBias, wedgeWidth, satMult);
