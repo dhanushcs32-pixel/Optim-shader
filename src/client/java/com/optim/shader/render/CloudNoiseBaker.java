@@ -249,17 +249,45 @@ public final class CloudNoiseBaker {
     /** Pre-bakes exact 0.012-UV finite differences of weather G & B channels into RGBA16F (6 fetches -> 2). */
     public static float[] generateWaterDerivRGBA(int size, byte[] weatherRGBA) {
         int mask = size - 1;
-        float stepTex = 0.012f * size;
+        float[] p4a  = buildPerlinGrad2D(4, 307);
+        float[] p8a  = buildPerlinGrad2D(8, 353);
+        float[] p16a = buildPerlinGrad2D(16, 401);
+        float[] p32a = buildPerlinGrad2D(32, 449);
+        float[] p8b  = buildPerlinGrad2D(8, 503);
+        float[] p16b = buildPerlinGrad2D(16, 557);
+        float[] p32b = buildPerlinGrad2D(32, 607);
+        float[] p64b = buildPerlinGrad2D(64, 659);
+        float[] h0 = new float[size * size];
+        float[] h1 = new float[size * size];
+        float invSize = 1.0f / size;
+        for (int y = 0; y < size; y++) {
+            float v = y * invSize;
+            int row = y * size;
+            for (int x = 0; x < size; x++) {
+                float u = x * invSize;
+                h0[row + x] = perlinPeriodicTable(u, v, 4, 3, p4a) * 0.34f
+                            + perlinPeriodicTable(u, v, 8, 7, p8a) * 0.30f
+                            + perlinPeriodicTable(u, v, 16, 15, p16a) * 0.22f
+                            + perlinPeriodicTable(u, v, 32, 31, p32a) * 0.14f;
+                h1[row + x] = perlinPeriodicTable(u, v, 8, 7, p8b) * 0.30f
+                            + perlinPeriodicTable(u, v, 16, 15, p16b) * 0.30f
+                            + perlinPeriodicTable(u, v, 32, 31, p32b) * 0.24f
+                            + perlinPeriodicTable(u, v, 64, 63, p64b) * 0.16f;
+            }
+        }
         float[] out = new float[size * size * 4];
         int k = 0;
         for (int y = 0; y < size; y++) {
+            int ym = ((y - 1) & mask) * size;
+            int y0 = y * size;
+            int yp = ((y + 1) & mask) * size;
             for (int x = 0; x < size; x++) {
-                float g0 = (weatherRGBA[(y * size + x) * 4 + 1] & 0xFF) * (1.0f / 255.0f);
-                float b0 = (weatherRGBA[(y * size + x) * 4 + 2] & 0xFF) * (1.0f / 255.0f);
-                out[k++] = sampleChannelBilinear(weatherRGBA, size, mask, 1, x + stepTex, y) - g0;
-                out[k++] = sampleChannelBilinear(weatherRGBA, size, mask, 1, x, y + stepTex) - g0;
-                out[k++] = sampleChannelBilinear(weatherRGBA, size, mask, 2, x + stepTex, y) - b0;
-                out[k++] = sampleChannelBilinear(weatherRGBA, size, mask, 2, x, y + stepTex) - b0;
+                int xm = (x - 1) & mask;
+                int xp = (x + 1) & mask;
+                out[k++] = (h0[y0 + xp] - h0[y0 + xm]) * 1.35f;
+                out[k++] = (h0[yp + x]  - h0[ym + x])  * 1.35f;
+                out[k++] = (h1[y0 + xp] - h1[y0 + xm]) * 1.35f;
+                out[k++] = (h1[yp + x]  - h1[ym + x])  * 1.35f;
             }
         }
         return out;
