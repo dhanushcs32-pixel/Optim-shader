@@ -250,9 +250,9 @@ public class SkyRenderer {
         spectrum.activeRainStrength = Math.max(uniforms.rainMorph, weatherSystem.stormDarken);
         float uwOvercast = clamp01(Math.max(sd, isStratus ? 0.78f : 0.0f));
         float uwScale = (0.024f + 0.976f * (1.0f - Math.max(nf * 0.96f, td * 0.80f))) * (1.0f - 0.48f * sd);
-        float uwBaseR = 0.008f + (0.032f - 0.008f) * sf + (0.026f - 0.008f) * df * 0.55f;
-        float uwBaseG = 0.085f + (0.056f - 0.085f) * sf + (0.036f - 0.085f) * df * 0.55f;
-        float uwBaseB = 0.135f + (0.078f - 0.135f) * sf + (0.068f - 0.135f) * df * 0.55f;
+        float uwBaseR = 0.005f + (0.028f - 0.005f) * sf + (0.022f - 0.005f) * df * 0.55f;
+        float uwBaseG = 0.058f + (0.044f - 0.058f) * sf + (0.028f - 0.058f) * df * 0.55f;
+        float uwBaseB = 0.098f + (0.064f - 0.098f) * sf + (0.054f - 0.098f) * df * 0.55f;
         float uwLinR = (uwBaseR + (0.022f - uwBaseR) * uwOvercast * 0.78f) * uwScale;
         float uwLinG = (uwBaseG + (0.048f - uwBaseG) * uwOvercast * 0.78f) * uwScale;
         float uwLinB = (uwBaseB + (0.058f - uwBaseB) * uwOvercast * 0.78f) * uwScale;

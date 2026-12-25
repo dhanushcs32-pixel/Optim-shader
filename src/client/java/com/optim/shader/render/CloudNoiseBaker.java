@@ -265,14 +265,14 @@ public final class CloudNoiseBaker {
             int row = y * size;
             for (int x = 0; x < size; x++) {
                 float u = x * invSize;
-                h0[row + x] = perlinPeriodicTable(u, v, 4, 3, p4a) * 0.34f
-                            + perlinPeriodicTable(u, v, 8, 7, p8a) * 0.30f
-                            + perlinPeriodicTable(u, v, 16, 15, p16a) * 0.22f
-                            + perlinPeriodicTable(u, v, 32, 31, p32a) * 0.14f;
-                h1[row + x] = perlinPeriodicTable(u, v, 8, 7, p8b) * 0.30f
-                            + perlinPeriodicTable(u, v, 16, 15, p16b) * 0.30f
-                            + perlinPeriodicTable(u, v, 32, 31, p32b) * 0.24f
-                            + perlinPeriodicTable(u, v, 64, 63, p64b) * 0.16f;
+                h0[row + x] = perlinPeriodicTable(u, v, 4, 3, p4a) * 0.50f
+                            + perlinPeriodicTable(u, v, 8, 7, p8a) * 0.28f
+                            + perlinPeriodicTable(u, v, 16, 15, p16a) * 0.15f
+                            + perlinPeriodicTable(u, v, 32, 31, p32a) * 0.07f;
+                h1[row + x] = perlinPeriodicTable(u, v, 8, 7, p8b) * 0.46f
+                            + perlinPeriodicTable(u, v, 16, 15, p16b) * 0.28f
+                            + perlinPeriodicTable(u, v, 32, 31, p32b) * 0.17f
+                            + perlinPeriodicTable(u, v, 64, 63, p64b) * 0.09f;
             }
         }
         float[] out = new float[size * size * 4];
@@ -284,10 +284,10 @@ public final class CloudNoiseBaker {
             for (int x = 0; x < size; x++) {
                 int xm = (x - 1) & mask;
                 int xp = (x + 1) & mask;
-                out[k++] = (h0[y0 + xp] - h0[y0 + xm]) * 1.35f;
-                out[k++] = (h0[yp + x]  - h0[ym + x])  * 1.35f;
-                out[k++] = (h1[y0 + xp] - h1[y0 + xm]) * 1.35f;
-                out[k++] = (h1[yp + x]  - h1[ym + x])  * 1.35f;
+                out[k++] = (h0[y0 + xp] - h0[y0 + xm]) * 1.15f;
+                out[k++] = (h0[yp + x]  - h0[ym + x])  * 1.15f;
+                out[k++] = (h1[y0 + xp] - h1[y0 + xm]) * 1.15f;
+                out[k++] = (h1[yp + x]  - h1[ym + x])  * 1.15f;
             }
         }
         return out;
