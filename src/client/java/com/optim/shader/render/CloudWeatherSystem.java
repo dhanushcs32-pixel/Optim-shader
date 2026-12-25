@@ -211,7 +211,10 @@ public class CloudWeatherSystem {
         if (rerolled) {
             lastRerollCount = spectrum.autoRerollCount;
             lastRegimeSlot = slot;
-            currentRegimeIdx = (currentRegimeIdx + 1) % CLEAR_REGIMES.length;
+            if (CLEAR_REGIMES.length > 1) {
+                int nextIdx = ThreadLocalRandom.current().nextInt(CLEAR_REGIMES.length - 1);
+                currentRegimeIdx = (nextIdx >= currentRegimeIdx) ? (nextIdx + 1) : nextIdx;
+            }
             initializedRegime = true;
             supercellPlaced = false;
         } else if (!initializedRegime || slot != lastRegimeSlot) {
@@ -448,7 +451,7 @@ public class CloudWeatherSystem {
         supercellX = camX + fx * dist;
         supercellY = 175.0f;
         supercellZ = camZ + fz * dist;
-        supercellVariant = Math.floorMod(lastRerollCount + currentRegimeIdx, 4);
+        supercellVariant = ThreadLocalRandom.current().nextInt(4);
         supercellPlaced = true;
     }
 
@@ -456,7 +459,7 @@ public class CloudWeatherSystem {
         supercellX = camX - windDirX * dist;
         supercellY = 175.0f;
         supercellZ = camZ - windDirZ * dist;
-        supercellVariant = Math.floorMod(lastRerollCount + 1, 4);
+        supercellVariant = ThreadLocalRandom.current().nextInt(4);
         supercellPlaced = true;
     }
 

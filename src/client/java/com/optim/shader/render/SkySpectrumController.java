@@ -62,6 +62,11 @@ public class SkySpectrumController {
     public boolean customMood = false;
     private float playTimeNorm = 0.0f;
     private long lastRemoteCmdNanos = 0L;
+    private int playGeneration = 0;
+    private volatile int cancelledPlayGen = -1;
+    private int serverPlayGen = -1;
+    private long lastPushedServerTod = Long.MIN_VALUE;
+    private long lastSentPlayTick = Long.MIN_VALUE;
     private long lastObservedMcTime = Long.MIN_VALUE;
     private ClientWorld lastTimeWorld = null;
 
@@ -100,9 +105,15 @@ public class SkySpectrumController {
     }
 
     public boolean setRealWorldTime(long targetTick, boolean allowRemoteCmd) {
+        return setRealWorldTime(targetTick, allowRemoteCmd, false);
+    }
+
+    public boolean setRealWorldTime(long targetTick, boolean allowRemoteCmd, boolean fromPlayCycle) {
         if (!isCreativePlayer()) return false;
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc == null || mc.world == null) return false;
+        final int gen = playGeneration;
+        if (fromPlayCycle && gen == cancelledPlayGen) return true;
         long normTick = Math.floorMod(targetTick, 24000L);
         IntegratedServer server = mc.getServer();
         if (server != null && !server.isStopped()) {
@@ -110,14 +121,47 @@ public class SkySpectrumController {
             long dayBase = Math.floorDiv(curTod, 24000L) * 24000L;
             long newTod = dayBase + normTick;
             syncWorldTime = true;
-            if (newTod == lastObservedMcTime) return true;
-            lastObservedMcTime = newTod;
-            mc.world.setTimeOfDay(newTod);
+            if (fromPlayCycle) {
+                if (newTod == lastSentPlayTick) return true;
+                lastSentPlayTick = newTod;
+            } else {
+                lastSentPlayTick = Long.MIN_VALUE;
+                if (newTod == lastObservedMcTime) return true;
+                lastObservedMcTime = newTod;
+                boolean daylight = mc.world.getGameRules().getBoolean(GameRules.DO_DAYLIGHT_CYCLE);
+                mc.world.setTimeOfDay(daylight ? newTod : (newTod == 0L ? -1L : -newTod));
+            }
             server.execute(() -> {
                 if (server.isStopped()) return;
+                if (fromPlayCycle) {
+                    if (gen == cancelledPlayGen) return;
+                    if (gen != serverPlayGen) {
+                        serverPlayGen = gen;
+                        lastPushedServerTod = Long.MIN_VALUE;
+                    }
+                    ServerWorld owCheck = server.getOverworld();
+                    if (owCheck != null && lastPushedServerTod != Long.MIN_VALUE
+                            && Math.abs(owCheck.getTimeOfDay() - lastPushedServerTod) > 100L) {
+                        cancelledPlayGen = gen;
+                        server.getPlayerManager().sendToAll(new WorldTimeUpdateS2CPacket(
+                            owCheck.getTime(), owCheck.getTimeOfDay(), owCheck.getGameRules().getBoolean(GameRules.DO_DAYLIGHT_CYCLE)
+                        ));
+                        mc.execute(() -> {
+                            if (playGeneration == gen) {
+                                playCycle = false;
+                                syncWorldTime = true;
+                                customMood = false;
+                                lastSentPlayTick = Long.MIN_VALUE;
+                                spectrumRevision++;
+                            }
+                        });
+                        return;
+                    }
+                }
                 for (ServerWorld sw : server.getWorlds()) {
                     sw.setTimeOfDay(newTod);
                 }
+                lastPushedServerTod = newTod;
                 ServerWorld ow = server.getOverworld();
                 if (ow != null) {
                     server.getPlayerManager().sendToAll(new WorldTimeUpdateS2CPacket(
@@ -148,7 +192,6 @@ public class SkySpectrumController {
         }
         spectrumRevision++;
     }
-
     public static boolean isCreativePlayer() {
         MinecraftClient mc = MinecraftClient.getInstance();
         return mc != null && mc.player != null && mc.player.isCreative();
@@ -216,7 +259,11 @@ public class SkySpectrumController {
     public void togglePlayCycle() {
         if (!isCreativePlayer()) return;
         playCycle = !playCycle;
-        if (playCycle) playTimeNorm = timeNorm;
+        if (playCycle) {
+            playTimeNorm = timeNorm;
+            playGeneration++;
+            lastSentPlayTick = Long.MIN_VALUE;
+        }
         lastPlayNanos = System.nanoTime();
     }
 
@@ -529,10 +576,10 @@ public class SkySpectrumController {
             if (mc == null || !mc.isPaused()) {
                 float dt = (lastPlayNanos == 0L) ? 0.016f : Math.min((now - lastPlayNanos) * 1e-9f, 0.1f);
                 float prevNorm = playTimeNorm;
-                playTimeNorm = (playTimeNorm + dt * 0.022f) % 1.0f;
+                playTimeNorm = (playTimeNorm + dt * (1.0f / 88.0f)) % 1.0f;
                 timeNorm = playTimeNorm;
                 if (prevNorm > 0.85f && playTimeNorm < 0.15f) spectrumRevision++;
-                if (!setRealWorldTime(timeNormToMcTick(playTimeNorm), false)) {
+                if (!setRealWorldTime(timeNormToMcTick(playTimeNorm), false, true)) {
                     syncWorldTime = false;
                 }
             }
@@ -546,9 +593,11 @@ public class SkySpectrumController {
         }
         if (world != null) {
             long rawTod = world.getTimeOfDay();
-            if (lastObservedMcTime != Long.MIN_VALUE && !syncWorldTime && !playCycle) {
+            if (lastObservedMcTime != Long.MIN_VALUE && !playCycle) {
                 if (Math.abs(rawTod - lastObservedMcTime) > 600L) {
                     syncWorldTime = true;
+                    customMood = false;
+                    spectrumRevision++;
                 }
             }
             lastObservedMcTime = rawTod;
