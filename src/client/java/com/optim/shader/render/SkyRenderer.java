@@ -248,10 +248,14 @@ public class SkyRenderer {
         );
         spectrum.activeLightningFlash = lf;
         spectrum.activeRainStrength = Math.max(uniforms.rainMorph, weatherSystem.stormDarken);
-        float uwScale = (0.022f + 0.978f * (1.0f - Math.max(nf * 0.96f, td * 0.80f))) * (1.0f - 0.62f * sd);
-        float uwLinR = (0.011f + (0.026f - 0.011f) * sf + (0.024f - 0.011f) * df * 0.55f) * uwScale;
-        float uwLinG = (0.064f + (0.042f - 0.064f) * sf + (0.026f - 0.064f) * df * 0.55f) * uwScale;
-        float uwLinB = (0.092f + (0.066f - 0.092f) * sf + (0.058f - 0.092f) * df * 0.55f) * uwScale;
+        float uwOvercast = clamp01(Math.max(sd, isStratus ? 0.78f : 0.0f));
+        float uwScale = (0.024f + 0.976f * (1.0f - Math.max(nf * 0.96f, td * 0.80f))) * (1.0f - 0.48f * sd);
+        float uwBaseR = 0.014f + (0.036f - 0.014f) * sf + (0.028f - 0.014f) * df * 0.55f;
+        float uwBaseG = 0.145f + (0.068f - 0.145f) * sf + (0.042f - 0.145f) * df * 0.55f;
+        float uwBaseB = 0.175f + (0.088f - 0.175f) * sf + (0.074f - 0.175f) * df * 0.55f;
+        float uwLinR = (uwBaseR + (0.022f - uwBaseR) * uwOvercast * 0.78f) * uwScale;
+        float uwLinG = (uwBaseG + (0.048f - uwBaseG) * uwOvercast * 0.78f) * uwScale;
+        float uwLinB = (uwBaseB + (0.058f - uwBaseB) * uwOvercast * 0.78f) * uwScale;
         spectrum.activeUnderwaterFogColor.set(
             (float) Math.pow(clamp01(uwLinR), 1.0 / 2.2),
             (float) Math.pow(clamp01(uwLinG), 1.0 / 2.2),
