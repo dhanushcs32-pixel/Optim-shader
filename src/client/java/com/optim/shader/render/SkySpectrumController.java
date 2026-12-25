@@ -70,18 +70,21 @@ public class SkySpectrumController {
     private long lastObservedMcTime = Long.MIN_VALUE;
     private ClientWorld lastTimeWorld = null;
 
-    private static float vanillaSunY(double tick) {
+    private static double vanillaSkyAngle(double tick) {
         double d = (tick / 24000.0 - 0.25) % 1.0;
         if (d < 0.0) d += 1.0;
         double e = 0.5 - Math.cos(d * Math.PI) * 0.5;
-        double skyAngle = (d * 2.0 + e) / 3.0;
-        return (float) Math.cos(skyAngle * Math.PI * 2.0);
+        return (d * 2.0 + e) / 3.0;
     }
 
-    public static long timeNormToMcTick(float tNorm) {
+    private static float vanillaSunY(double tick) {
+        return (float) Math.cos(vanillaSkyAngle(tick) * Math.PI * 2.0);
+    }
+
+    public static double timeNormToMcTickExact(float tNorm) {
         float t = clamp01(tNorm);
-        if (t <= 0.002f) return 6000L;
-        if (t >= 0.995f) return 18000L;
+        if (t <= 0.002f) return 6000.0;
+        if (t >= 0.995f) return 18000.0;
         float targetSunY;
         if (t <= 0.30f) {
             targetSunY = 0.22f - (t / 0.30f) * 0.11f;
@@ -101,7 +104,11 @@ public class SkySpectrumController {
             double mid = 0.5 * (lo + hi);
             if (vanillaSunY(mid) > targetSunY) lo = mid; else hi = mid;
         }
-        return Math.round(0.5 * (lo + hi));
+        return 0.5 * (lo + hi);
+    }
+
+    public static long timeNormToMcTick(float tNorm) {
+        return Math.round(timeNormToMcTickExact(tNorm));
     }
 
     public boolean setRealWorldTime(long targetTick, boolean allowRemoteCmd) {
@@ -610,7 +617,15 @@ public class SkySpectrumController {
 
         if (world != null) {
             float tickDelta = (mc != null) ? mc.getRenderTickCounter().getTickDelta(false) : 0.0f;
-            float skyAngle = world.getSkyAngle(tickDelta);
+            boolean daylight = !world.getDimension().hasFixedTime() && world.getGameRules().getBoolean(GameRules.DO_DAYLIGHT_CYCLE);
+            float skyAngle;
+            if (playCycle && creative && syncWorldTime) {
+                skyAngle = (float) vanillaSkyAngle(timeNormToMcTickExact(playTimeNorm));
+            } else if (daylight && (mc == null || !mc.isPaused()) && !playCycle) {
+                skyAngle = (float) vanillaSkyAngle(world.getTimeOfDay() + (double) clamp01(tickDelta));
+            } else {
+                skyAngle = world.getSkyAngle(tickDelta);
+            }
             double skyRad = skyAngle * Math.PI * 2.0;
             float mcSunY = (float) Math.cos(skyRad);
             u.mcVanillaNight = clamp01(1.0f - smoothstep(-0.22f, 0.06f, mcSunY));

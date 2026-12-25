@@ -163,9 +163,9 @@ public class TerrainShadowPass {
             || Float.isNaN(lastCloudBakeCx)
             || Math.abs(shadowCenterX - lastCloudBakeCx) > 0.5f
             || Math.abs(shadowCenterZ - lastCloudBakeCz) > 0.5f
-            || Math.abs(uniforms.sunDir.x - lastCloudBakeSunX) > 0.004f
-            || Math.abs(uniforms.sunDir.y - lastCloudBakeSunY) > 0.004f
-            || Math.abs(uniforms.sunDir.z - lastCloudBakeSunZ) > 0.004f
+            || Math.abs(uniforms.sunDir.x - lastCloudBakeSunX) > 0.0004f
+            || Math.abs(uniforms.sunDir.y - lastCloudBakeSunY) > 0.0004f
+            || Math.abs(uniforms.sunDir.z - lastCloudBakeSunZ) > 0.0004f
             || (spectrum.spectrumRevision != lastCloudBakeSpecRev);
         boolean sunUp = (uniforms.sunDir.y > 0.01f);
         if ((sunUp && cloudBakeDirty) || (!sunUp && !cloudShadowClearedAtNight)) {
@@ -183,7 +183,7 @@ public class TerrainShadowPass {
             bakeShader.setUniform1f("uShadowRefY", shadowRefY);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             bakeShader.unbind();
-            cloudBakeCooldown = 5;
+            cloudBakeCooldown = 2;
             lastCloudBakeCx = shadowCenterX;
             lastCloudBakeCz = shadowCenterZ;
             lastCloudBakeSunX = uniforms.sunDir.x;
@@ -195,11 +195,11 @@ public class TerrainShadowPass {
             cloudBakeCooldown--;
         }
         boolean sunMoved = Float.isNaN(lastTerrSunX)
-            || Math.abs(uniforms.sunDir.x - lastTerrSunX) > 0.004f
-            || Math.abs(uniforms.sunDir.y - lastTerrSunY) > 0.004f
+            || Math.abs(uniforms.sunDir.x - lastTerrSunX) > 0.00005f
+            || Math.abs(uniforms.sunDir.y - lastTerrSunY) > 0.00005f
             || ((uniforms.sunDir.y > 0.015f) != (lastTerrSunY > 0.015f))
             || ((uniforms.sunDir.y < -0.04f) != (lastTerrSunY < -0.04f))
-            || Math.abs(uniforms.sunDir.z - lastTerrSunZ) > 0.004f;
+            || Math.abs(uniforms.sunDir.z - lastTerrSunZ) > 0.00005f;
         int hmRev = surfaceMap.getRevision();
         if (hmRev != lastTerrBakeHmRev || sunMoved) {
             lastTerrBakeHmRev = hmRev;
