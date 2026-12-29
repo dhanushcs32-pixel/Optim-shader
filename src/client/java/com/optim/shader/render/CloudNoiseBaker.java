@@ -230,24 +230,8 @@ public final class CloudNoiseBaker {
         return data;
     }
 
-    private static float sampleChannelBilinear(byte[] rgba, int size, int mask, int ch, float fx, float fy) {
-        int x0 = ((int) Math.floor(fx)) & mask;
-        int y0 = ((int) Math.floor(fy)) & mask;
-        int x1 = (x0 + 1) & mask;
-        int y1 = (y0 + 1) & mask;
-        float tx = fx - (float) Math.floor(fx);
-        float ty = fy - (float) Math.floor(fy);
-        float v00 = (rgba[(y0 * size + x0) * 4 + ch] & 0xFF) * (1.0f / 255.0f);
-        float v10 = (rgba[(y0 * size + x1) * 4 + ch] & 0xFF) * (1.0f / 255.0f);
-        float v01 = (rgba[(y1 * size + x0) * 4 + ch] & 0xFF) * (1.0f / 255.0f);
-        float v11 = (rgba[(y1 * size + x1) * 4 + ch] & 0xFF) * (1.0f / 255.0f);
-        float vx0 = v00 + (v10 - v00) * tx;
-        float vx1 = v01 + (v11 - v01) * tx;
-        return vx0 + (vx1 - vx0) * ty;
-    }
-
-    /** Pre-bakes exact 0.012-UV finite differences of weather G & B channels into RGBA16F (6 fetches -> 2). */
-    public static float[] generateWaterDerivRGBA(int size, byte[] weatherRGBA) {
+    /** Pre-bakes 1-texel central-difference derivatives of two periodic Perlin fBm fields into RGBA16F. */
+    public static float[] generateWaterDerivRGBA(int size) {
         int mask = size - 1;
         float[] p4a  = buildPerlinGrad2D(4, 307);
         float[] p8a  = buildPerlinGrad2D(8, 353);

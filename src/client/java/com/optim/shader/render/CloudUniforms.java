@@ -209,11 +209,8 @@ public class CloudUniforms {
         shader.setUniform1f("uSunsetFactor", sunsetFactor);
         shader.setUniform1f("uDuskFactor", duskFactor);
         shader.setUniform1f("uTwilightDark", twilightDark);
-        shader.setUniform1f("uManualSpectrum", manualSpectrum);
         shader.setUniform3f("uCloudSeed", cloudSeedX, cloudSeedZ, cloudSeedHash);
-        shader.setUniform1f("uSpectrumMood", spectrumMood);
         shader.setUniform1f("uCloudSizeMult", cloudSizeMult);
-        shader.setUniform1f("uCrepuscularRays", crepuscularRays);
         shader.setUniform1f("uNightFactor", nightFactor);
         shader.setUniform1f("uHazeDensity", hazeDensity);
 

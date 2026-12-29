@@ -2,7 +2,7 @@ package com.optim.shader.render;
 
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.world.ClientWorld;
-import net.minecraft.entity.Entity;
+
 import net.minecraft.entity.LightningEntity;
 import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.util.math.Vec3d;
@@ -140,7 +140,7 @@ public class CloudWeatherSystem {
         testFrontElapsed = 0.0f;
     }
 
-    public void update(ClientWorld world, float tickDelta, SkySpectrumController spectrum, float camX, float camY, float camZ, float camYaw) {
+    public void update(ClientWorld world, float tickDelta, SkySpectrumController spectrum, float camX, float camY, float camZ, float camYaw, java.util.List<LightningEntity> lightningEntities) {
         MinecraftClient mcSess = MinecraftClient.getInstance();
         Object session = (mcSess != null) ? mcSess.getNetworkHandler() : null;
         if (session != lastSessionToken) {
@@ -200,7 +200,7 @@ public class CloudWeatherSystem {
             }
                     // Smooth physical ground wetness (wets over ~22s in rain, dries slowly over ~55s after storm)
             updateTerrainWetness(world, tickDelta, spectrum, dt);
-            updateLightning(world, tickDelta, spectrum, camX, camY, camZ, camYaw, dt);
+            updateLightning(world, tickDelta, spectrum, camX, camY, camZ, camYaw, dt, lightningEntities);
             lastManualGenus = g;
             return;
         }
@@ -349,20 +349,20 @@ public class CloudWeatherSystem {
         stormDarken += (targetDarken - stormDarken) * (1.0f - (float) Math.exp(-dt * darkRate));
         // Smooth physical ground wetness (wets over ~22s in rain, dries slowly over ~55s after storm)
         updateTerrainWetness(world, tickDelta, spectrum, dt);
-        updateLightning(world, tickDelta, spectrum, camX, camY, camZ, camYaw, dt);
+        updateLightning(world, tickDelta, spectrum, camX, camY, camZ, camYaw, dt, lightningEntities);
     }
     private void updateLightning(ClientWorld world, float tickDelta, SkySpectrumController spectrum,
-                                 float camX, float camY, float camZ, float camYaw, float dt) {
+                                 float camX, float camY, float camZ, float camYaw, float dt,
+                                 java.util.List<LightningEntity> lightningEntities) {
         int mcTicks = (world != null) ? world.getLightningTicksLeft() : 0;
         LightningEntity nearestBolt = null;
         double bestBoltD2 = Double.MAX_VALUE;
-        if (world != null) {
-            for (Entity e : world.getEntities()) {
-                if (e instanceof LightningEntity le) {
-                    Vec3d p = le.getPos();
-                    double d2 = (p.x - camX) * (p.x - camX) + (p.z - camZ) * (p.z - camZ);
-                    if (d2 < bestBoltD2) { bestBoltD2 = d2; nearestBolt = le; }
-                }
+        if (lightningEntities != null) {
+            for (int i = 0; i < lightningEntities.size(); i++) {
+                LightningEntity le = lightningEntities.get(i);
+                Vec3d p = le.getPos();
+                double d2 = (p.x - camX) * (p.x - camX) + (p.z - camZ) * (p.z - camZ);
+                if (d2 < bestBoltD2) { bestBoltD2 = d2; nearestBolt = le; }
             }
         }
         int boltId = (nearestBolt != null) ? nearestBolt.getId() : Integer.MIN_VALUE;

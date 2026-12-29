@@ -131,6 +131,12 @@ public class OptimWaterPass {
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
 
         if (st1 != GL30.GL_FRAMEBUFFER_COMPLETE || st2 != GL30.GL_FRAMEBUFFER_COMPLETE) {
+            if (opaqueColorTex != 0) { GL11.glDeleteTextures(opaqueColorTex); opaqueColorTex = 0; }
+            if (opaqueDepthTex != 0) { GL11.glDeleteTextures(opaqueDepthTex); opaqueDepthTex = 0; }
+            if (opaqueFbo != 0)      { GL30.glDeleteFramebuffers(opaqueFbo); opaqueFbo = 0; }
+            if (transDepthTex != 0)  { GL11.glDeleteTextures(transDepthTex); transDepthTex = 0; }
+            if (transDepthFbo != 0)  { GL30.glDeleteFramebuffers(transDepthFbo); transDepthFbo = 0; }
+            snapW = 0; snapH = 0; snapDepthFmt = 0;
             return false;
         }
         snapW = w;
@@ -139,7 +145,7 @@ public class OptimWaterPass {
         return true;
     }
 
-    private void updateKelvinWakes(ClientWorld world, float camX, float camZ) {
+    private void updateKelvinWakes(ClientWorld world, float camX, float camZ, java.util.List<Entity> wakeEntities) {
         long now = System.nanoTime();
         boolean paused = (MinecraftClient.getInstance() != null && MinecraftClient.getInstance().isPaused());
         float dt = (paused || lastWakeNanos == 0L) ? (paused ? 0.0f : 0.016f) : Math.min((now - lastWakeNanos) * 1e-9f, 0.12f);
@@ -164,7 +170,9 @@ public class OptimWaterPass {
         if (emitTrail) trailEmitAccum = 0.0f;
         int trailEmittedThisTick = 0;
 
-        for (Entity e : world.getEntities()) {
+        if (wakeEntities == null) return;
+        for (int ei = 0; ei < wakeEntities.size(); ei++) {
+            Entity e = wakeEntities.get(ei);
             boolean isBoat = (e instanceof BoatEntity);
             boolean isPlayer = (e instanceof PlayerEntity);
             if (!isBoat && !e.isTouchingWater()) continue;
@@ -268,7 +276,8 @@ public class OptimWaterPass {
         TerrainShadowPass terrainShadowPass,
         CloudTextures cloudTextures,
         CloudMap2D midCloudsMap,
-        CloudMap2D highCloudsMap
+        CloudMap2D highCloudsMap,
+        java.util.List<Entity> wakeEntities
     ) {
         if (!isReadyToRender(spectrum, fc.camera)) return;
         if (fc.viewport[2] != snapW || fc.viewport[3] != snapH) return;
@@ -286,7 +295,7 @@ public class OptimWaterPass {
         fc.restoreFboAndViewport();
 
         try {
-            updateKelvinWakes(fc.world, fc.camX, fc.camZ);
+            updateKelvinWakes(fc.world, fc.camX, fc.camZ, wakeEntities);
 
             int activeTrailCount = 0;
             for (int i = 0; i < MAX_TRAIL_WAKES; i++) {

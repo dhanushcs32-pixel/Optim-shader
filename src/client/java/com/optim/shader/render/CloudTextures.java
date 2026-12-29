@@ -25,14 +25,14 @@ public class CloudTextures {
     public synchronized void preloadCpu() {
         if (initialized) return;
         if (preWeather == null)    preWeather    = CloudNoiseBaker.generateCloudNoiseRGBA(WEATHER_SIZE);
-        if (preWaterDeriv == null) preWaterDeriv = CloudNoiseBaker.generateWaterDerivRGBA(WEATHER_SIZE, preWeather);
+        if (preWaterDeriv == null) preWaterDeriv = CloudNoiseBaker.generateWaterDerivRGBA(WEATHER_SIZE);
         if (preDetail3D == null)   preDetail3D   = CloudNoiseBaker.generateCloudDetail3DR8(DETAIL_3D_SIZE);
     }
 
     public synchronized void ensureInit() {
         if (initialized) return;
         byte[] wData   = (preWeather != null) ? preWeather : CloudNoiseBaker.generateCloudNoiseRGBA(WEATHER_SIZE);
-        float[] wdData = (preWaterDeriv != null) ? preWaterDeriv : CloudNoiseBaker.generateWaterDerivRGBA(WEATHER_SIZE, wData);
+        float[] wdData = (preWaterDeriv != null) ? preWaterDeriv : CloudNoiseBaker.generateWaterDerivRGBA(WEATHER_SIZE);
         byte[] dData   = (preDetail3D != null) ? preDetail3D : CloudNoiseBaker.generateCloudDetail3DR8(DETAIL_3D_SIZE);
         preWeather = null;
         preWaterDeriv = null;

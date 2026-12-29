@@ -182,7 +182,8 @@ public class RadianceWetPass {
         if (fullW != optimWaterPass.getSnapW() || fullH != optimWaterPass.getSnapH()) return;
         if (doGi && !ensureHalfResFbos(fullW, fullH, fc.prevDrawFbo, fc.prevReadFbo)) {
             doGi = false;
-            if (!doTerrainFx && !doWet && !doNight && !doHaze && !doSheen && !doCloud && !doLights) return;
+            hasPrevFrame = false;
+            if (!doTerrainFx && !doWet && !doNight && !doHaze && !doSheen && !doCloud && !doLights && !doLightning) return;
         }
 
         try {
@@ -221,7 +222,7 @@ public class RadianceWetPass {
 
                 cascadeShader.setUniform3f("uCamPos", fc.camX, fc.camY, fc.camZ);
                 cascadeShader.setUniform3f("uPrevCamPos", prevCamPos.x, prevCamPos.y, prevCamPos.z);
-                cascadeShader.setUniform3f("uSunDir", uniforms.sunDir.x, uniforms.sunDir.y, uniforms.sunDir.z);
+
                 cascadeShader.setUniform3f("uSkyZenith", uniforms.skyZenith.x, uniforms.skyZenith.y, uniforms.skyZenith.z);
                 cascadeShader.setUniform3f("uSkyHorizon", uniforms.skyHorizon.x, uniforms.skyHorizon.y, uniforms.skyHorizon.z);
                 cascadeShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
@@ -263,7 +264,8 @@ public class RadianceWetPass {
                 GpuPassProfiler.end();
 
                 pingIdx = 1 - pingIdx;
-                frameIndex++;
+                net.minecraft.client.MinecraftClient mcRw = net.minecraft.client.MinecraftClient.getInstance();
+                if (mcRw == null || !mcRw.isPaused()) frameIndex++;
                 prevViewProj.set(fc.projMat).mul(fc.viewMat);
                 prevCamPos.set(fc.camX, fc.camY, fc.camZ);
                 hasPrevFrame = true;
@@ -315,6 +317,13 @@ public class RadianceWetPass {
                         && ensurePointLightFbos(fullW, fullH, fc.prevDrawFbo, fc.prevReadFbo)) {
                     RenderSystem.disableDepthTest();
                     GpuPassProfiler.begin(GpuPassProfiler.Pass.POINT_LIGHT);
+                    int plPad = 4;
+                    int plSx0 = Math.max(0, (int) Math.floor(lightBoundsArr[0] * plW) - plPad);
+                    int plSy0 = Math.max(0, (int) Math.floor(lightBoundsArr[1] * plH) - plPad);
+                    int plSx1 = Math.min(plW, (int) Math.ceil(lightBoundsArr[2] * plW) + plPad);
+                    int plSy1 = Math.min(plH, (int) Math.ceil(lightBoundsArr[3] * plH) + plPad);
+                    GL11.glEnable(GL11.GL_SCISSOR_TEST);
+                    GL11.glScissor(plSx0, plSy0, Math.max(1, plSx1 - plSx0), Math.max(1, plSy1 - plSy0));
                     GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, plRawFbo);
                     GL11.glViewport(0, 0, plW, plH);
                     GL13.glActiveTexture(GL13.GL_TEXTURE2); GL11.glBindTexture(GL11.GL_TEXTURE_2D, opaqueDepth);
@@ -363,6 +372,7 @@ public class RadianceWetPass {
                     pointLightBlurShader.setUniform4fv("uLightBounds", lightBoundsArr);
                     GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
                     pointLightBlurShader.unbind();
+                    GL11.glDisable(GL11.GL_SCISSOR_TEST);
                     GpuPassProfiler.end();
                     hasPointLightTex = true;
                 }

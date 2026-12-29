@@ -273,14 +273,23 @@ public class EndSkyPass {
     private PreloadedBeltAssets decodeBeltAssetsParallel() {
         PreloadedBeltAssets b = new PreloadedBeltAssets();
         if (destroyed) return null;
+        ExecutorService pool = getDecodePool();
+        @SuppressWarnings("unchecked")
+        CompletableFuture<DecodedImg>[] futures = new CompletableFuture[MW_STRIP_FILES.length];
+        for (int i = 0; i < MW_STRIP_FILES.length; i++) {
+            final String path = MW_STRIP_FILES[i];
+            futures[i] = CompletableFuture.supplyAsync(() -> destroyed ? null : decodePng(path, 4), pool);
+        }
         DecodedImg[] strips = new DecodedImg[MW_STRIP_FILES.length];
         boolean stripsOk = true;
         for (int i = 0; i < MW_STRIP_FILES.length; i++) {
-            if (destroyed) { stripsOk = false; break; }
-            strips[i] = decodePng(MW_STRIP_FILES[i], 4);
-            if (strips[i] == null || (i > 0 && (strips[i].w != strips[0].w || strips[i].h != strips[0].h))) {
+            try {
+                strips[i] = futures[i].join();
+            } catch (Exception e) {
+                strips[i] = null;
+            }
+            if (destroyed || strips[i] == null || (stripsOk && i > 0 && (strips[i].w != strips[0].w || strips[i].h != strips[0].h))) {
                 stripsOk = false;
-                break;
             }
         }
         if (stripsOk) {
@@ -416,7 +425,7 @@ public class EndSkyPass {
                     }
                 }
             }, pool);
-            heavyLoadFuture = beltLoadFuture.thenRunAsync(() -> {
+            heavyLoadFuture = beltLoadFuture.whenCompleteAsync((ignoredBelt, beltErr) -> {
                 try {
                     if (destroyed) return;
                     long td0 = System.nanoTime();
@@ -559,7 +568,7 @@ public class EndSkyPass {
                     if (plateUploadCursor >= data.plates.size()) {
                         data.freeAll();
                         activeUpload = null;
-                        System.out.println("[OptimShader] Finished incremental End upload (" + manifestPlates.size() + " plates, RGB8 Galactic Belt)");
+                        System.out.println("[OptimShader] Finished incremental End upload (" + manifestPlates.size() + " plates, RGBA8 Galactic Belt)");
                     }
                 }
             }
@@ -714,12 +723,10 @@ public class EndSkyPass {
             System.out.println("[OptimShader] Capped End stars to GPU GL_MAX_TEXTURE_BUFFER_SIZE=" + maxTboTexels + " (kept " + valid + " brightest)");
         }
         int[] baseCounts = new int[NUM_SECTORS];
-        int totalBase = 0;
         for (int i = 0; i < valid; i++) {
             int packed = colPack[i * 4 + 3] & 0xFF;
             if ((packed & 0x80) != 0 || (packed & 0x7F) >= 23) {
                 baseCounts[secOf[i] & 0xFF]++;
-                totalBase++;
             }
         }
         int cursor = 0;

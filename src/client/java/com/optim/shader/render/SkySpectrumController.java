@@ -306,8 +306,10 @@ public class SkySpectrumController {
 
     public void togglePlayCycle() {
         if (!isCreativePlayer()) return;
-        playCycle = !playCycle;
         if (playCycle) {
+            stopPlayCycle();
+        } else {
+            playCycle = true;
             playTimeNorm = timeNorm;
             playGeneration++;
             lastSentPlayTick = Long.MIN_VALUE;

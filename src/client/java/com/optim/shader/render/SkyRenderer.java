@@ -37,6 +37,7 @@ public class SkyRenderer {
     private double simTimeSec = 0.0;
     private float lastOverworldCamX = Float.NaN, lastOverworldCamY = Float.NaN, lastOverworldCamZ = Float.NaN;
     private boolean commonInitialized = false;
+    private boolean pausedThisFrame = false;
 
     private final int[] cloudFbo = new int[2];
     private final int[] cloudTex = new int[2];
@@ -80,6 +81,7 @@ public class SkyRenderer {
         long now = System.nanoTime();
         MinecraftClient mc = MinecraftClient.getInstance();
         boolean paused = (mc != null && mc.isPaused());
+        pausedThisFrame = paused;
         if (!paused && lastFrameNanos != 0L) {
             double dt = Math.min((now - lastFrameNanos) * 1e-9, 0.25);
             simTimeSec += dt;
@@ -270,9 +272,46 @@ public class SkyRenderer {
     }
 
     private boolean overworldStatePrepared = false;
+    private final java.util.ArrayList<net.minecraft.entity.LightningEntity> frameLightning = new java.util.ArrayList<>(4);
+    private final java.util.ArrayList<net.minecraft.entity.decoration.EndCrystalEntity> frameEndCrystals = new java.util.ArrayList<>(12);
+    private final java.util.ArrayList<net.minecraft.entity.Entity> frameWakeEntities = new java.util.ArrayList<>(16);
+    private boolean entitiesCollectedThisFrame = false;
+    private ClientWorld lastEntityWorld = null;
+
+    private void collectFrameEntities(ClientWorld world) {
+        if (entitiesCollectedThisFrame && world == lastEntityWorld) return;
+        entitiesCollectedThisFrame = true;
+        lastEntityWorld = world;
+        frameLightning.clear();
+        frameEndCrystals.clear();
+        frameWakeEntities.clear();
+        if (world == null) return;
+        var key = world.getRegistryKey();
+        boolean collectCrystals = (key == net.minecraft.world.World.END);
+        boolean collectWakes = (key == net.minecraft.world.World.OVERWORLD && spectrum.waterMode != 2);
+        for (net.minecraft.entity.Entity e : world.getEntities()) {
+            if (e instanceof net.minecraft.entity.LightningEntity le) {
+                frameLightning.add(le);
+            } else if (collectCrystals && e instanceof net.minecraft.entity.decoration.EndCrystalEntity ec) {
+                frameEndCrystals.add(ec);
+            }
+            if (collectWakes && (e instanceof net.minecraft.entity.vehicle.BoatEntity || e.isTouchingWater())) {
+                frameWakeEntities.add(e);
+            }
+        }
+    }
+
+    private void clearFrameEntities() {
+        entitiesCollectedThisFrame = false;
+        lastEntityWorld = null;
+        frameLightning.clear();
+        frameEndCrystals.clear();
+        frameWakeEntities.clear();
+    }
 
     public void prepareOverworldFog(ClientWorld world, net.minecraft.client.render.Camera camera, float tickDelta) {
         if (world == null || camera == null) return;
+        entitiesCollectedThisFrame = false;
         net.minecraft.util.math.Vec3d p = camera.getPos();
         updateOverworldState(world, (float) p.x, (float) p.y, (float) p.z, camera.getYaw(), tickDelta);
         overworldStatePrepared = true;
@@ -286,8 +325,9 @@ public class SkyRenderer {
             spectrum.onNewSession();
             hasPrevCloud = false;
         }
+        collectFrameEntities(world);
         spectrum.apply(uniforms, world);
-        weatherSystem.update(world, tickDelta, spectrum, camX, camY, camZ, camYaw);
+        weatherSystem.update(world, tickDelta, spectrum, camX, camY, camZ, camYaw, frameLightning);
 
         float minCloudY = 9999.0f;
         if (spectrum.cloudGenus == SkySpectrumController.GENUS_AUTO || spectrum.cloudGenus == 2) {
@@ -354,6 +394,9 @@ public class SkyRenderer {
             int sceneDepthTex = MinecraftClient.getInstance().getFramebuffer().getDepthAttachment();
             boolean useSceneDepth = isSceneDepthValid(sceneDepthTex);
             boolean isSubmerged = (frameCtx.camera != null && frameCtx.camera.getSubmersionType() != net.minecraft.block.enums.CameraSubmersionType.NONE);
+            if (frameCtx.isEnd || frameCtx.isNether || !overworldStatePrepared) {
+                entitiesCollectedThisFrame = false;
+            }
             if (frameCtx.isEnd) {
                 overworldStatePrepared = false;
                 lastOverworldCamX = Float.NaN;
@@ -530,7 +573,7 @@ public class SkyRenderer {
                 shader.setUniform1i("uRenderPass", 1);
                 lastWrittenCloudTex = cloudTex[writeCloudIdx];
                 cloudPing = 1 - cloudPing;
-                cloudFrameIdx++;
+                if (!pausedThisFrame) cloudFrameIdx++;
                 prevViewProjNoTrans.set(frameCtx.viewProjNoTrans);
                 hasPrevCloud = true;
             } else {
@@ -585,13 +628,18 @@ public class SkyRenderer {
         if (!commonInitialized) return;
         frameCtx.begin(ctx, (float) simTimeSec, false, false);
         try {
-            optimPostPass.updateLights(frameCtx.world, frameCtx.camera);
+            collectFrameEntities(frameCtx.world);
+            optimPostPass.updateLights(frameCtx.world, frameCtx.camera, frameLightning, frameEndCrystals);
+            boolean needCloudFg = (frameCtx.isOverworld && lastWrittenCloudTex > 0 && lastMinCloudY < 500.0f)
+                && (!worldSurfaceMap.coversWorld(frameCtx.world, frameCtx.camX, frameCtx.camZ)
+                    || frameCtx.camY >= lastMinCloudY - 14.0f
+                    || worldSurfaceMap.getMaxMbY() >= lastMinCloudY - 14.0f);
             boolean needRadianceSnap = frameCtx.isNether || frameCtx.isEnd
                 || terrainShadowPass.isReadyThisFrame()
                 || (OptimPostPass.activePointLightCount > 0)
                 || (frameCtx.isOverworld && Math.max(uniforms.sunsetFactor, uniforms.duskFactor) > 0.02f && uniforms.nightFactor < 0.90f)
                 || (frameCtx.isOverworld && uniforms.lightningFlash > 0.005f)
-                || (frameCtx.isOverworld && lastWrittenCloudTex > 0 && lastMinCloudY < 500.0f);
+                || needCloudFg;
             optimWaterPass.captureOpaqueSnapshot(frameCtx, spectrum, needRadianceSnap);
             radianceWetPass.renderAfterEntities(
                 frameCtx,
@@ -603,8 +651,8 @@ public class SkyRenderer {
                 cloudTextures,
                 midCloudsMap,
                 highCloudsMap,
-                frameCtx.isOverworld ? lastWrittenCloudTex : 0,
-                frameCtx.isOverworld ? lastMinCloudY : 9999.0f
+                needCloudFg ? lastWrittenCloudTex : 0,
+                needCloudFg ? lastMinCloudY : 9999.0f
             );
             if (frameCtx.isOverworld && radianceWetPass.didCompositeLastFrame() && optimWaterPass.isReadyToRender(spectrum, frameCtx.camera)) {
                 optimWaterPass.captureLitOpaqueColor(frameCtx);
@@ -628,7 +676,8 @@ public class SkyRenderer {
                     terrainShadowPass,
                     cloudTextures,
                     midCloudsMap,
-                    highCloudsMap
+                    highCloudsMap,
+                    frameWakeEntities
                 );
                 renderedWater = true;
             }
@@ -637,6 +686,7 @@ public class SkyRenderer {
                 : optimWaterPass.capturePostTranslucentDepth(frameCtx);
             optimPostPass.renderPostPass(frameCtx, uniforms, postDepthTex);
         } finally {
+            clearFrameEntities();
             frameCtx.end();
         }
     }
@@ -668,6 +718,7 @@ public class SkyRenderer {
         optimWaterPass.destroy();
         radianceWetPass.destroy();
         optimPostPass.destroy();
+        clearFrameEntities();
         endSkyPass.destroy();
         GlUtils.destroyShared();
     }

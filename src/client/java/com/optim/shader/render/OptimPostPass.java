@@ -10,7 +10,7 @@ import net.minecraft.client.gl.Framebuffer;
 
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.world.ClientWorld;
-import net.minecraft.entity.Entity;
+
 import net.minecraft.entity.LightningEntity;
 import net.minecraft.entity.decoration.EndCrystalEntity;
 import net.minecraft.item.Item;
@@ -74,8 +74,7 @@ public class OptimPostPass {
     private final float[] lightBoundsArr = new float[4];
     private int cachedLightCount = 0;
     private int cachedLavaCount = 0;
-    private int lightScanCooldown = 0;
-    private int minRescanCooldown = 0;
+    private long lastLightScanNanos = 0L;
     private double lastScanX = 1e9, lastScanY = 1e9, lastScanZ = 1e9;
     private float lastScanYaw = 1e9f;
     private float lastScanPitch = 1e9f;
@@ -278,7 +277,7 @@ public class OptimPostPass {
             && isOpaqueNeighbor(world, sec, lx, ly, lz - 1, wx, wy, wz - 1);
     }
 
-    public void updateLights(ClientWorld world, Camera camera) {
+    public void updateLights(ClientWorld world, Camera camera, java.util.List<LightningEntity> lightningEntities, java.util.List<EndCrystalEntity> endCrystals) {
         if (world == null || camera == null) {
             activePointLightCount = 0;
             activeHandLightIdx = -1;
@@ -293,11 +292,15 @@ public class OptimPostPass {
         float dyaw = Math.abs(yaw - lastScanYaw);
         if (dyaw > 180.0f) dyaw = 360.0f - dyaw;
         float dpitch = Math.abs(pitch - lastScanPitch);
-        if (minRescanCooldown > 0) minRescanCooldown--;
+        long nowScanN = System.nanoTime();
+        MinecraftClient mcScan = MinecraftClient.getInstance();
+        boolean scanPaused = (mcScan != null && mcScan.isPaused());
+        long scanElapsed = nowScanN - lastLightScanNanos;
         boolean movedOrTurned = (dx * dx + dy * dy + dz * dz > 2.25) || (dyaw > 18.0f) || (dpitch > 18.0f);
         boolean needRescan = (world != lastLightWorld)
-            || (--lightScanCooldown <= 0)
-            || (minRescanCooldown <= 0 && movedOrTurned);
+            || (lastLightScanNanos == 0L)
+            || (!scanPaused && scanElapsed >= 200_000_000L)
+            || (!scanPaused && movedOrTurned && scanElapsed >= 100_000_000L);
 
         double yawRad = Math.toRadians(yaw);
         double pitchRad = Math.toRadians(camera.getPitch());
@@ -318,8 +321,7 @@ public class OptimPostPass {
             lastScanZ = cam.z;
             lastScanYaw = yaw;
             lastScanPitch = pitch;
-            lightScanCooldown = 12;
-            minRescanCooldown = 6;
+            lastLightScanNanos = nowScanN;
             cachedLightCount = 0;
             cachedLavaCount = 0;
 
@@ -534,14 +536,14 @@ public class OptimPostPass {
 
         int crystalLightsAdded = 0;
         int boltSlot = -1;
-        for (Entity ent : world.getEntities()) {
-            if (boltSlot < 0 && ent instanceof LightningEntity) {
-                Vec3d lp = ent.getPos();
+        if (lightningEntities != null) {
+            for (int i = 0; i < lightningEntities.size(); i++) {
+                Vec3d lp = lightningEntities.get(i).getPos();
                 double ldx = lp.x - cam.x, ldz = lp.z - cam.z;
                 if (ldx * ldx + ldz * ldz < 96.0 * 96.0) {
                     int slot = (activePointLightCount < MAX_POINT_LIGHTS)
-                    ? activePointLightCount++
-                    : ((boltSlot == MAX_POINT_LIGHTS - 1) ? (MAX_POINT_LIGHTS - 2) : (MAX_POINT_LIGHTS - 1));
+                        ? activePointLightCount++
+                        : (MAX_POINT_LIGHTS - 1);
                     int o = slot * 4;
                     activePointLightPos[o]     = (float) ldx;
                     activePointLightPos[o + 1] = (float) (lp.y + 6.0 - cam.y);
@@ -554,9 +556,13 @@ public class OptimPostPass {
                     activePointLightClearance[slot] = 0.50f;
                     activeHasHalo[slot]             = true;
                     boltSlot = slot;
+                    break;
                 }
-            } else if (isEndNow && crystalLightsAdded < 6 && ent instanceof EndCrystalEntity) {
-                Vec3d cp = ent.getPos();
+            }
+        }
+        if (isEndNow && endCrystals != null) {
+            for (int i = 0; i < endCrystals.size() && crystalLightsAdded < 6; i++) {
+                Vec3d cp = endCrystals.get(i).getPos();
                 double cdx = cp.x - cam.x, cdy = cp.y + 1.2 - cam.y, cdz = cp.z - cam.z;
                 if (cdx * cdx + cdy * cdy + cdz * cdz < 56.0 * 56.0) {
                     int slot = (activePointLightCount < MAX_PLACED_LIGHTS)
@@ -861,7 +867,8 @@ public class OptimPostPass {
             godrayShader.setUniform1i("uPrevGodrayTex", 2);
             godrayShader.setUniform1f("uTemporalBlend", tBlend);
             godrayShader.setUniform3f("uSunScreenUV", sunU, sunV, sunVis);
-            godrayShader.setUniform3f("uSunColor", uniforms.sunColor.x, uniforms.sunColor.y, uniforms.sunColor.z);
+            org.joml.Vector3f sLin = uniforms.getSunLin();
+            godrayShader.setUniform3f("uSunLin", sLin.x, sLin.y, sLin.z);
             godrayShader.setUniform1f("uSunsetFactor", uniforms.sunsetFactor);
             godrayShader.setUniform1f("uDuskFactor", uniforms.duskFactor);
             godrayShader.setUniform1f("uStormDarken", uniforms.stormDarken);
@@ -1015,6 +1022,13 @@ public class OptimPostPass {
         if (visCount > 0 && hasStandaloneDepth && haloFbo != 0
                 && lightBoundsArr[2] > lightBoundsArr[0] && lightBoundsArr[3] > lightBoundsArr[1]) {
             GpuPassProfiler.begin(GpuPassProfiler.Pass.POST_HALO);
+            int hPad = 4;
+            int hSx0 = Math.max(0, (int) Math.floor(lightBoundsArr[0] * haloW) - hPad);
+            int hSy0 = Math.max(0, (int) Math.floor(lightBoundsArr[1] * haloH) - hPad);
+            int hSx1 = Math.min(haloW, (int) Math.ceil(lightBoundsArr[2] * haloW) + hPad);
+            int hSy1 = Math.min(haloH, (int) Math.ceil(lightBoundsArr[3] * haloH) + hPad);
+            GL11.glEnable(GL11.GL_SCISSOR_TEST);
+            GL11.glScissor(hSx0, hSy0, Math.max(1, hSx1 - hSx0), Math.max(1, hSy1 - hSy0));
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, haloFbo);
             GL11.glViewport(0, 0, haloW, haloH);
             haloShader.bind();
@@ -1038,6 +1052,7 @@ public class OptimPostPass {
             haloShader.setUniform4fv("uPointLightScreen", visScreen);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             haloShader.unbind();
+            GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GpuPassProfiler.end();
             hasHaloTex = true;
         }
@@ -1101,7 +1116,7 @@ public class OptimPostPass {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         GL13.glActiveTexture(GL13.GL_TEXTURE3);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
-        frameIndex = (frameIndex + 1) & 1023;
+        if (!mc.isPaused()) frameIndex = (frameIndex + 1) & 1023;
         GpuPassProfiler.endFrame();
     }
 

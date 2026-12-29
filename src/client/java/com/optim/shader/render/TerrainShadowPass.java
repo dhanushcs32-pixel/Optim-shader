@@ -38,9 +38,11 @@ public class TerrainShadowPass {
     private int fxH = 0;
 
     private int lastTerrBakeHmRev = -1;
+    private boolean lastTerrUnderwater = false;
+    private boolean terrShadowClearedInDeadZone = false;
     private float lastTerrSunX = Float.NaN, lastTerrSunY = Float.NaN, lastTerrSunZ = Float.NaN;
     private boolean cloudShadowClearedAtNight = false;
-    private int cloudBakeCooldown = 0;
+    private long lastCloudBakeNanos = 0L;
     private float lastCloudBakeCx = Float.NaN, lastCloudBakeCz = Float.NaN;
     private float lastCloudBakeSunX = Float.NaN, lastCloudBakeSunY = Float.NaN, lastCloudBakeSunZ = Float.NaN;
     private int lastCloudBakeSpecRev = -1;
@@ -127,8 +129,9 @@ public class TerrainShadowPass {
                 GL30.glClearBufferfv(GL11.GL_COLOR, 0, CLEAR_TERR);
                 fc.restoreFboAndViewport();
                 fxOffCleared = true;
-                cloudBakeCooldown = 0;
+                lastCloudBakeNanos = 0L;
                 lastTerrBakeHmRev = -1;
+                terrShadowClearedInDeadZone = false;
             }
             return;
         }
@@ -166,7 +169,13 @@ public class TerrainShadowPass {
         GpuPassProfiler.begin(GpuPassProfiler.Pass.SHADOW_GTAO);
         try {
 
-        boolean cloudBakeDirty = (cloudBakeCooldown <= 0)
+        net.minecraft.client.MinecraftClient mcTs = net.minecraft.client.MinecraftClient.getInstance();
+        boolean paused = (mcTs != null && mcTs.isPaused());
+        long nowN = System.nanoTime();
+        boolean windTickDue = !paused && (uniforms.cloudWindSpeed > 0.01f || uniforms.frontStrength > 0.01f)
+            && ((nowN - lastCloudBakeNanos) >= 50_000_000L);
+        boolean cloudBakeDirty = (lastCloudBakeNanos == 0L)
+            || windTickDue
             || Float.isNaN(lastCloudBakeCx)
             || Math.abs(shadowCenterX - lastCloudBakeCx) > 0.5f
             || Math.abs(shadowCenterZ - lastCloudBakeCz) > 0.5f
@@ -175,7 +184,7 @@ public class TerrainShadowPass {
             || Math.abs(uniforms.sunDir.z - lastCloudBakeSunZ) > 0.0004f
             || (spectrum.spectrumRevision != lastCloudBakeSpecRev);
         boolean sunUp = (uniforms.sunDir.y > 0.01f);
-        if ((sunUp && cloudBakeDirty) || (!sunUp && !cloudShadowClearedAtNight)) {
+        if (sunUp && cloudBakeDirty) {
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, shadowFbo);
             GL11.glViewport(0, 0, SHADOW_RES, SHADOW_RES);
             bakeShader.bind();
@@ -190,41 +199,60 @@ public class TerrainShadowPass {
             bakeShader.setUniform1f("uShadowRefY", shadowRefY);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             bakeShader.unbind();
-            cloudBakeCooldown = 2;
+            lastCloudBakeNanos = nowN;
             lastCloudBakeCx = shadowCenterX;
             lastCloudBakeCz = shadowCenterZ;
             lastCloudBakeSunX = uniforms.sunDir.x;
             lastCloudBakeSunY = uniforms.sunDir.y;
             lastCloudBakeSunZ = uniforms.sunDir.z;
             lastCloudBakeSpecRev = spectrum.spectrumRevision;
-            cloudShadowClearedAtNight = !sunUp;
-        } else if (cloudBakeCooldown > 0) {
-            cloudBakeCooldown--;
+            cloudShadowClearedAtNight = false;
+        } else if (!sunUp && !cloudShadowClearedAtNight) {
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, shadowFbo);
+            GL30.glClearBufferfv(GL11.GL_COLOR, 0, CLEAR_WHITE);
+            lastCloudBakeNanos = 0L;
+            cloudShadowClearedAtNight = true;
         }
+        boolean sunInDeadZone = (uniforms.sunDir.y <= 0.015f && uniforms.sunDir.y >= -0.04f);
+        boolean isUnderwater = (fc.camera != null && fc.camera.getSubmersionType() == net.minecraft.block.enums.CameraSubmersionType.WATER);
         boolean sunMoved = Float.isNaN(lastTerrSunX)
             || Math.abs(uniforms.sunDir.x - lastTerrSunX) > 0.00005f
             || Math.abs(uniforms.sunDir.y - lastTerrSunY) > 0.00005f
             || ((uniforms.sunDir.y > 0.015f) != (lastTerrSunY > 0.015f))
             || ((uniforms.sunDir.y < -0.04f) != (lastTerrSunY < -0.04f))
             || Math.abs(uniforms.sunDir.z - lastTerrSunZ) > 0.00005f;
+        boolean needTerrShadowBake = (spectrum.terrainFxMode == 0) || (spectrum.waterMode != 2);
         int hmRev = surfaceMap.getRevision();
-        if (hmRev != lastTerrBakeHmRev || sunMoved) {
-            lastTerrBakeHmRev = hmRev;
-            lastTerrSunX = uniforms.sunDir.x;
-            lastTerrSunY = uniforms.sunDir.y;
-            lastTerrSunZ = uniforms.sunDir.z;
+        if (needTerrShadowBake && uniforms.stormDarken <= 0.92f) {
+            if (sunInDeadZone) {
+                if (!terrShadowClearedInDeadZone) {
+                    GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, terrainShadowFbo);
+                    GL30.glClearBufferfv(GL11.GL_COLOR, 0, CLEAR_TERR);
+                    terrShadowClearedInDeadZone = true;
+                    lastTerrBakeHmRev = -1;
+                }
+            } else if (terrShadowClearedInDeadZone || hmRev != lastTerrBakeHmRev || sunMoved || isUnderwater != lastTerrUnderwater) {
+                terrShadowClearedInDeadZone = false;
+                lastTerrBakeHmRev = hmRev;
+                lastTerrUnderwater = isUnderwater;
+                lastTerrSunX = uniforms.sunDir.x;
+                lastTerrSunY = uniforms.sunDir.y;
+                lastTerrSunZ = uniforms.sunDir.z;
 
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, terrainShadowFbo);
-            GL11.glViewport(0, 0, WorldSurfaceMap.RES, WorldSurfaceMap.RES);
-            GL13.glActiveTexture(GL13.GL_TEXTURE9);
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, surfaceMap.getHeightmapTex());
+                GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, terrainShadowFbo);
+                GL11.glViewport(0, 0, WorldSurfaceMap.RES, WorldSurfaceMap.RES);
+                GL13.glActiveTexture(GL13.GL_TEXTURE9);
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, surfaceMap.getHeightmapTex());
 
-            terrainShadowBakeShader.bind();
-            terrainShadowBakeShader.setUniform1i("uWorldHeightmap", 9);
-            terrainShadowBakeShader.setUniform3f("uSunDir", uniforms.sunDir.x, uniforms.sunDir.y, uniforms.sunDir.z);
-            terrainShadowBakeShader.setUniform2i("uOriginTexel", surfaceMap.getOriginTexX(), surfaceMap.getOriginTexZ());
-            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
-            terrainShadowBakeShader.unbind();
+                terrainShadowBakeShader.bind();
+                terrainShadowBakeShader.setUniform1i("uWorldHeightmap", 9);
+                terrainShadowBakeShader.setUniform3f("uSunDir", uniforms.sunDir.x, uniforms.sunDir.y, uniforms.sunDir.z);
+                terrainShadowBakeShader.setUniform2i("uOriginTexel", surfaceMap.getOriginTexX(), surfaceMap.getOriginTexZ());
+                terrainShadowBakeShader.setUniform1f("uMaxHeightY", surfaceMap.getMaxOccY() + 2.5f);
+                terrainShadowBakeShader.setUniform1f("uWaterDepthMargin", isUnderwater ? 48.0f : 0.0f);
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+                terrainShadowBakeShader.unbind();
+            }
         }
 
         fc.viewMat.transformDirection(uniforms.sunDir, viewSunDir).normalize();
