@@ -150,7 +150,7 @@ public class SkySpectrumScreen extends Screen {
             v -> {
                 controller.spectrumMood = (float) v;
                 controller.customMood = true;
-                controller.playCycle = false;
+                controller.stopPlayCycle();
                 controller.notifySpectrumEdited();
                 syncToggleLabels();
             }
@@ -221,7 +221,7 @@ public class SkySpectrumScreen extends Screen {
             btn -> {
                 controller.syncWorldTime = !controller.syncWorldTime;
                 if (controller.syncWorldTime) {
-                    controller.playCycle = false;
+                    controller.stopPlayCycle();
                     controller.customMood = false;
                 }
                 controller.notifySpectrumEdited();
@@ -303,7 +303,17 @@ public class SkySpectrumScreen extends Screen {
     @Override
     public boolean mouseReleased(double mouseX, double mouseY, int button) {
         draggingFunnel = false;
+        controller.flushPendingRemoteTime();
         return super.mouseReleased(mouseX, mouseY, button);
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (com.optim.shader.OptimShaderClient.isMenuKey(keyCode, scanCode)) {
+            this.close();
+            return true;
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
     }
 
     @Override

@@ -486,7 +486,7 @@ public class CloudWeatherSystem {
 
     private int[] getSingleplayerWeatherCountdown() {
         IntegratedServer server = MinecraftClient.getInstance().getServer();
-        if (server == null) {
+        if (server == null || server.isStopped()) {
             spCountdownBuf[0] = -1;
             spCountdownBuf[1] = 0;
             return spCountdownBuf;

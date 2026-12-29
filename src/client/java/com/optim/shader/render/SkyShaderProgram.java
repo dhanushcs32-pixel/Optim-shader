@@ -70,10 +70,6 @@ public class SkyShaderProgram {
             String inc = null;
             if (t.startsWith("#include \"") && t.endsWith("\"")) {
                 inc = t.substring(10, t.length() - 1);
-            } else if (t.startsWith("// #include \"") && t.endsWith("\"")) {
-                inc = t.substring(13, t.length() - 1);
-            } else if (t.startsWith("//#include \"") && t.endsWith("\"")) {
-                inc = t.substring(12, t.length() - 1);
             }
             if (inc != null) {
                 String fullInc = inc.startsWith("/") ? inc : (SHADER_ROOT + inc);

@@ -96,7 +96,14 @@ public class TerrainShadowPass {
 
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
-        if (fxFbo == 0 || blurFbo == 0) return false;
+        if (fxFbo == 0 || blurFbo == 0) {
+            if (fxTex != 0)   { GL11.glDeleteTextures(fxTex); fxTex = 0; }
+            if (fxFbo != 0)   { GL30.glDeleteFramebuffers(fxFbo); fxFbo = 0; }
+            if (blurTex != 0) { GL11.glDeleteTextures(blurTex); blurTex = 0; }
+            if (blurFbo != 0) { GL30.glDeleteFramebuffers(blurFbo); blurFbo = 0; }
+            fxW = 0; fxH = 0;
+            return false;
+        }
         fxW = targetW;
         fxH = targetH;
         return true;
@@ -257,7 +264,7 @@ public class TerrainShadowPass {
         lightingShader.setUniform2f("uHeightOriginUv", surfaceMap.getOriginUvX(), surfaceMap.getOriginUvZ());
         lightingShader.setUniform2f("uFullInvRes", 1.0f / Math.max(fullW, 1), 1.0f / Math.max(fullH, 1));
         lightingShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
-        lightingShader.setUniform1f("uFogFar", Math.max(RenderSystem.getShaderFogEnd(), 64.0f));
+        lightingShader.setUniform1f("uFogFar", Math.max(RenderSystem.getShaderFogEnd(), 4.0f));
         lightingShader.setUniform1i("uTerrainFxMode", spectrum.terrainFxMode);
 
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
@@ -301,7 +308,7 @@ public class TerrainShadowPass {
         lightingShader.setUniformMatrix4f("uInvViewMat", fc.invView);
         lightingShader.setUniform2f("uFullInvRes", 1.0f / Math.max(fullW, 1), 1.0f / Math.max(fullH, 1));
         lightingShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
-        lightingShader.setUniform1f("uFogFar", Math.max(RenderSystem.getShaderFogEnd(), 48.0f));
+        lightingShader.setUniform1f("uFogFar", Math.max(RenderSystem.getShaderFogEnd(), 4.0f));
         lightingShader.setUniform1i("uTerrainFxMode", isEnd ? 4 : 3);
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
         lightingShader.unbind();

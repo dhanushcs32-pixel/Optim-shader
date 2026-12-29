@@ -1,5 +1,6 @@
 package com.optim.shader.render;
 
+import org.lwjgl.opengl.ARBTimerQuery;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL33;
@@ -35,6 +36,7 @@ public final class GpuPassProfiler {
 
     private static boolean initialized = false;
     private static boolean supported = false;
+    private static boolean useCore33 = false;
     private static boolean inQuery = false;
 
     private static final int[][] startQueryIds = new int[RING_SIZE][MAX_SPANS];
@@ -61,7 +63,8 @@ public final class GpuPassProfiler {
         initialized = true;
         try {
             GLCapabilities caps = GL.getCapabilities();
-            supported = (caps != null && (caps.OpenGL33 || caps.GL_ARB_timer_query));
+            useCore33 = (caps != null && caps.OpenGL33);
+            supported = (caps != null && (useCore33 || caps.GL_ARB_timer_query));
             if (supported) {
                 for (int r = 0; r < RING_SIZE; r++) {
                     GL15.glGenQueries(startQueryIds[r]);
@@ -75,6 +78,17 @@ public final class GpuPassProfiler {
         }
     }
 
+    private static void queryTimestamp(int id) {
+        if (useCore33) GL33.glQueryCounter(id, GL33.GL_TIMESTAMP);
+        else ARBTimerQuery.glQueryCounter(id, ARBTimerQuery.GL_TIMESTAMP);
+    }
+
+    private static long getQueryResult64(int id) {
+        return useCore33
+            ? GL33.glGetQueryObjectui64(id, GL15.GL_QUERY_RESULT)
+            : ARBTimerQuery.glGetQueryObjectui64(id, GL15.GL_QUERY_RESULT);
+    }
+
     public static void begin(Pass pass) {
         if (!enabled) return;
         ensureInit();
@@ -82,14 +96,14 @@ public final class GpuPassProfiler {
         int idx = spanCount[writeSlot];
         if (idx >= MAX_SPANS) return;
         spanPass[writeSlot][idx] = pass.ordinal();
-        GL33.glQueryCounter(startQueryIds[writeSlot][idx], GL33.GL_TIMESTAMP);
+        queryTimestamp(startQueryIds[writeSlot][idx]);
         inQuery = true;
     }
 
     public static void end() {
         if (!inQuery) return;
         int idx = spanCount[writeSlot];
-        GL33.glQueryCounter(endQueryIds[writeSlot][idx], GL33.GL_TIMESTAMP);
+        queryTimestamp(endQueryIds[writeSlot][idx]);
         inQuery = false;
         spanCount[writeSlot]++;
     }
@@ -113,8 +127,8 @@ public final class GpuPassProfiler {
                 int qEnd   = endQueryIds[readSlot][i];
                 if (GL15.glGetQueryObjecti(qEnd, GL15.GL_QUERY_RESULT_AVAILABLE) != 0
                         && GL15.glGetQueryObjecti(qStart, GL15.GL_QUERY_RESULT_AVAILABLE) != 0) {
-                    long t0 = GL33.glGetQueryObjectui64(qStart, GL15.GL_QUERY_RESULT);
-                    long t1 = GL33.glGetQueryObjectui64(qEnd, GL15.GL_QUERY_RESULT);
+                    long t0 = getQueryResult64(qStart);
+                    long t1 = getQueryResult64(qEnd);
                     long ns = t1 - t0;
                     if (ns >= 0L && ns < 500_000_000L) {
                         framePassNs[spanPass[readSlot][i]] += ns;

@@ -36,6 +36,7 @@ public class RadianceWetPass {
     private int frameIndex = 0;
     private boolean hasPrevFrame = false;
     private boolean compositedLastFrame = false;
+    private int lastSpectrumRev = -1;
     private ClientWorld lastWorld = null;
 
     private final Matrix4f prevViewProj = new Matrix4f();
@@ -73,7 +74,14 @@ public class RadianceWetPass {
         plBlurFbo = GlUtils.createColorFbo(plBlurTex);
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
-        if (plRawFbo == 0 || plBlurFbo == 0) return false;
+        if (plRawFbo == 0 || plBlurFbo == 0) {
+            if (plRawTex != 0)  { GL11.glDeleteTextures(plRawTex); plRawTex = 0; }
+            if (plRawFbo != 0)  { GL30.glDeleteFramebuffers(plRawFbo); plRawFbo = 0; }
+            if (plBlurTex != 0) { GL11.glDeleteTextures(plBlurTex); plBlurTex = 0; }
+            if (plBlurFbo != 0) { GL30.glDeleteFramebuffers(plBlurFbo); plBlurFbo = 0; }
+            plW = 0; plH = 0;
+            return false;
+        }
         plW = targetW;
         plH = targetH;
         return true;
@@ -107,6 +115,15 @@ public class RadianceWetPass {
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
 
         if (giHistFbo[0] == 0 || giHistFbo[1] == 0 || giBlurFbo == 0 || giFinalFbo == 0) {
+            for (int i = 0; i < 2; i++) {
+                if (giHistTex[i] != 0) { GL11.glDeleteTextures(giHistTex[i]); giHistTex[i] = 0; }
+                if (giHistFbo[i] != 0) { GL30.glDeleteFramebuffers(giHistFbo[i]); giHistFbo[i] = 0; }
+            }
+            if (giBlurTex != 0)  { GL11.glDeleteTextures(giBlurTex); giBlurTex = 0; }
+            if (giBlurFbo != 0)  { GL30.glDeleteFramebuffers(giBlurFbo); giBlurFbo = 0; }
+            if (giFinalTex != 0) { GL11.glDeleteTextures(giFinalTex); giFinalTex = 0; }
+            if (giFinalFbo != 0) { GL30.glDeleteFramebuffers(giFinalFbo); giFinalFbo = 0; }
+            giW = 0; giH = 0;
             return false;
         }
         giW = targetW;
@@ -135,14 +152,19 @@ public class RadianceWetPass {
         } else if (hasPrevFrame && prevCamPos.distanceSquared(fc.camX, fc.camY, fc.camZ) > 256.0f) {
             hasPrevFrame = false;
         }
+        if (spectrum.spectrumRevision != lastSpectrumRev) {
+            lastSpectrumRev = spectrum.spectrumRevision;
+            hasPrevFrame = false;
+        }
         if (!optimWaterPass.hasOpaqueSnapshot()) return;
-        if (fc.camera.getSubmersionType() != CameraSubmersionType.NONE) { hasPrevFrame = false; return; }
+        boolean isEndWater = (fc.isEnd && fc.camera.getSubmersionType() == CameraSubmersionType.WATER);
+        if (fc.camera.getSubmersionType() != CameraSubmersionType.NONE && !isEndWater) { hasPrevFrame = false; return; }
 
         boolean isNether    = fc.isNether;
         boolean isEnd       = fc.isEnd;
         boolean isOverworld = fc.isOverworld;
-        boolean doTerrainFx = terrainShadowPass.isReadyThisFrame();
-        boolean doGi        = (spectrum.giMode != 0);
+        boolean doTerrainFx = !isEndWater && terrainShadowPass.isReadyThisFrame();
+        boolean doGi        = !isEndWater && (spectrum.giMode != 0);
         boolean doWet       = (isOverworld && uniforms.terrainWetness > 0.015f);
         boolean doNight     = (isOverworld && uniforms.manualSpectrum > 0.01f && Math.max(Math.max(uniforms.nightFactor, uniforms.twilightDark), uniforms.mcVanillaNight) > 0.01f);
         boolean doHaze      = (isNether || isEnd || uniforms.hazeDensity > 0.005f);
@@ -314,7 +336,7 @@ public class RadianceWetPass {
                     pointLightShader.setUniform1f("uManualSpectrum", uniforms.manualSpectrum);
                     pointLightShader.setUniform1f("uMcVanillaNight", uniforms.mcVanillaNight);
                     pointLightShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
-                    pointLightShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 64.0f));
+                    pointLightShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 4.0f));
                     pointLightShader.setUniform1i("uIsNether", isNether ? 1 : 0);
                     pointLightShader.setUniform1i("uIsEnd", isEnd ? 1 : 0);
                     pointLightShader.setUniform2f("uHeightCenterXZ", surfaceMap.getCenterX(), surfaceMap.getCenterZ());
@@ -396,6 +418,7 @@ public class RadianceWetPass {
             compositeShader.setUniformMatrix4f("uInvViewMat", fc.invView);
 
             compositeShader.setUniform3f("uCamPos", fc.camX, fc.camY, fc.camZ);
+            compositeShader.setUniform1f("uCamOutdoor", isOverworld ? surfaceMap.sampleCamOutdoor(fc.camX, fc.camY, fc.camZ) : 1.0f);
             compositeShader.setUniform1f("uTime", fc.elapsedSec);
             compositeShader.setUniform3f("uCloudWind", uniforms.getWindOffsetX(), 0.0f, uniforms.getWindOffsetZ());
             compositeShader.setUniform3f("uCloudSeed", uniforms.cloudSeedX, uniforms.cloudSeedZ, uniforms.cloudSeedHash);
@@ -440,7 +463,7 @@ public class RadianceWetPass {
             compositeShader.setUniform1i("uWaterPassActive", (isOverworld && spectrum.waterMode != 2) ? 1 : 0);
             compositeShader.setUniform3f("uNetherFogCol", spectrum.activeNetherFogColor.x, spectrum.activeNetherFogColor.y, spectrum.activeNetherFogColor.z);
             compositeShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
-            compositeShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 64.0f));
+            compositeShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 4.0f));
 
             compositeShader.setUniform2f("uHeightCenterXZ", surfaceMap.getCenterX(), surfaceMap.getCenterZ());
             compositeShader.setUniform1f("uHeightSpan", surfaceMap.getSpan());

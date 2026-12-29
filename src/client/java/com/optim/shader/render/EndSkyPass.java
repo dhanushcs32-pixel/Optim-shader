@@ -208,6 +208,14 @@ public class EndSkyPass {
         return decodePool;
     }
 
+    private synchronized void shutdownDecodePool() {
+        ExecutorService pool = decodePool;
+        decodePool = null;
+        if (pool != null && !pool.isShutdown()) {
+            pool.shutdown();
+        }
+    }
+
     private int starDirVbo = 0;
     private int starColVbo = 0;
     private int starDirTboTex = 0;
@@ -409,15 +417,19 @@ public class EndSkyPass {
                 }
             }, pool);
             heavyLoadFuture = beltLoadFuture.thenRunAsync(() -> {
-                if (destroyed) return;
-                long td0 = System.nanoTime();
-                PreloadedHeavyAssets d = decodeHeavyAssetsCpu();
-                if (d != null) {
-                    if (destroyed) d.freeAll();
-                    else {
-                        readyHeavyAssets = d;
-                        System.out.println("[OptimShader] Decoded End Carina & plates in " + ((System.nanoTime() - td0) / 1_000_000L) + "ms");
+                try {
+                    if (destroyed) return;
+                    long td0 = System.nanoTime();
+                    PreloadedHeavyAssets d = decodeHeavyAssetsCpu();
+                    if (d != null) {
+                        if (destroyed) d.freeAll();
+                        else {
+                            readyHeavyAssets = d;
+                            System.out.println("[OptimShader] Decoded End Carina & plates in " + ((System.nanoTime() - td0) / 1_000_000L) + "ms");
+                        }
                     }
+                } finally {
+                    shutdownDecodePool();
                 }
             }, pool);
         }

@@ -374,7 +374,7 @@ public class OptimWaterPass {
             waterShader.setUniform1f("uStratusMist", uniforms.stratusMist);
             waterShader.setUniform1f("uLightningFlash", uniforms.lightningFlash);
             waterShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
-            waterShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 16.0f));
+            waterShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 4.0f));
             waterShader.setUniform1i("uWaterMode", spectrum.waterMode);
             waterShader.setUniform1i("uCameraUnderwater", fc.camera.getSubmersionType() == CameraSubmersionType.WATER ? 1 : 0);
             waterShader.setUniform1i("uOpaqueAlreadyLit", opaqueColorLit ? 1 : 0);

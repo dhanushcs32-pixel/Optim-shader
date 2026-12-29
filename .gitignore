@@ -86,6 +86,11 @@ cloud-lab.zip
 shader_refs_sheets/
 shader_refs_unpacked/
 *_bundle.txt
+audit_bundles/
+optim_all_compact.txt
+round*.txt
+optim_audit.txt
+remaining_shaders.txt
 *.zip
 *.7z
 *.rar

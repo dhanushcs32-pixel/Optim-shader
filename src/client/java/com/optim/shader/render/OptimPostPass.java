@@ -751,6 +751,21 @@ public class OptimPostPass {
 
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
+        if (!ok) {
+            if (sceneColorTex != 0) { GL11.glDeleteTextures(sceneColorTex); sceneColorTex = 0; }
+            if (sceneCopyFbo != 0)  { GL30.glDeleteFramebuffers(sceneCopyFbo); sceneCopyFbo = 0; }
+            if (godrayTex != 0)     { GL11.glDeleteTextures(godrayTex); godrayTex = 0; }
+            if (godrayFbo != 0)     { GL30.glDeleteFramebuffers(godrayFbo); godrayFbo = 0; }
+            if (godrayBlurTex != 0) { GL11.glDeleteTextures(godrayBlurTex); godrayBlurTex = 0; }
+            if (godrayBlurFbo != 0) { GL30.glDeleteFramebuffers(godrayBlurFbo); godrayBlurFbo = 0; }
+            if (haloTex != 0)       { GL11.glDeleteTextures(haloTex); haloTex = 0; }
+            if (haloFbo != 0)       { GL30.glDeleteFramebuffers(haloFbo); haloFbo = 0; }
+            for (int i = 0; i < BLOOM_MIPS; i++) {
+                if (bloomTex[i] != 0) { GL11.glDeleteTextures(bloomTex[i]); bloomTex[i] = 0; }
+                if (bloomFbo[i] != 0) { GL30.glDeleteFramebuffers(bloomFbo[i]); bloomFbo[i] = 0; }
+            }
+            sceneW = 0; sceneH = 0;
+        }
         return ok;
     }
 
@@ -774,9 +789,13 @@ public class OptimPostPass {
         int fullW = (fc.viewport[2] >= 16) ? fc.viewport[2] : mcFbo.textureWidth;
         int fullH = (fc.viewport[3] >= 16) ? fc.viewport[3] : mcFbo.textureHeight;
         int offscreenDepthTex = (standaloneDepthTex > 0) ? standaloneDepthTex : mcFbo.getDepthAttachment();
-        if (fullW < 16 || fullH < 16 || offscreenDepthTex <= 0) return;
+        if (fullW < 16 || fullH < 16 || offscreenDepthTex <= 0) {
+            GpuPassProfiler.endFrame();
+            return;
+        }
 
         if (!ensureBuffers(fullW, fullH, fc.prevDrawFbo, fc.prevReadFbo)) {
+            GpuPassProfiler.endFrame();
             return;
         }
 
@@ -925,8 +944,8 @@ public class OptimPostPass {
         int visCount = 0;
         float minU = 1.0f, minV = 1.0f, maxU = 0.0f, maxV = 0.0f;
         if (!submerged && activePointLightCount > 0 && standaloneDepthTex > 0) {
-            float p00 = Math.abs(projMat.m00()) * 0.5f;
-            float p11 = Math.abs(projMat.m11()) * 0.5f;
+            float p00 = (float) Math.sqrt(projMat.m00() * projMat.m00() + projMat.m10() * projMat.m10() + projMat.m20() * projMat.m20()) * 0.5f;
+            float p11 = (float) Math.sqrt(projMat.m01() * projMat.m01() + projMat.m11() * projMat.m11() + projMat.m21() * projMat.m21()) * 0.5f;
             for (int i = 0; i < activePointLightCount; i++) {
                 if (i == activeHandLightIdx || !activeHasHalo[i]) continue;
                 int o = i * 4;

@@ -26,6 +26,13 @@ public final class WorldSurfaceMap {
     private static final float DRY = -1000.0f;
     private static final int LOCAL_RAD = 20;
     private static final int CAVE_WATER_RAD = 56;
+    private static final int[] CAM_OUTDOOR_OFFS = {
+         0,  0, 36,
+         2,  0, 16,
+        -2,  0, 16,
+         0,  2, 16,
+         0, -2, 16
+    };
 
     private int heightmapTex = 0;
     private int waterMapTex = 0;
@@ -615,6 +622,29 @@ public final class WorldSurfaceMap {
     public float getOriginUvX()   { return originTexX / SPAN; }
     public float getOriginUvZ()   { return originTexZ / SPAN; }
     public int getRevision()      { return revision; }
+
+    public float sampleCamOutdoor(float camX, float camY, float camZ) {
+        if (lastWorld == null || Float.isNaN(centerX)) return 1.0f;
+        int cx = (int) Math.floor(camX);
+        int cz = (int) Math.floor(camZ);
+        float sum = 0.0f;
+        float wSum = 0.0f;
+        for (int i = 0; i < CAM_OUTDOOR_OFFS.length; i += 3) {
+            int wx = cx + CAM_OUTDOOR_OFFS[i];
+            int wz = cz + CAM_OUTDOOR_OFFS[i + 1];
+            if (Math.abs(wx - centerX) >= HALF - 2 || Math.abs(wz - centerZ) >= HALF - 2) continue;
+            int tx = Math.floorMod(wx, RES);
+            int tz = Math.floorMod(wz, RES);
+            float h = hmGrid[(tz * RES + tx) * 4];
+            if (h <= -1500.0f) continue;
+            float t = Math.max(0.0f, Math.min(1.0f, (camY - (h - 1.5f)) / 1.4f));
+            float s = t * t * (3.0f - 2.0f * t);
+            float w = CAM_OUTDOOR_OFFS[i + 2];
+            sum += s * w;
+            wSum += w;
+        }
+        return (wSum > 0.0f) ? (sum / wSum) : 1.0f;
+    }
 
     public void destroy() {
         if (heightmapTex != 0) { GL11.glDeleteTextures(heightmapTex); heightmapTex = 0; }

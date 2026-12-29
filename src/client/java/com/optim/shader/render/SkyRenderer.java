@@ -218,7 +218,7 @@ public class SkyRenderer {
             float stTwi = 1.0f - 0.28f * td * (1.0f - nf * 0.70f);
             float mR = 0.64f * (1.0f - nf * 0.88f) * stTwi;
             float mG = 0.69f * (1.0f - nf * 0.88f) * stTwi;
-            float mB = 0.75f * (1.0f - nf * 0.84f) * stTwi;
+            float mB = 0.75f * (1.0f - nf * 0.88f) * stTwi;
             r += (mR - r) * 0.65f;
             g += (mG - g) * 0.65f;
             b += (mB - b) * 0.65f;
@@ -283,7 +283,7 @@ public class SkyRenderer {
         Object session = (mcSess != null) ? mcSess.getNetworkHandler() : null;
         if (session != lastSessionToken) {
             lastSessionToken = session;
-            spectrum.randomizeCloudLayout();
+            spectrum.onNewSession();
             hasPrevCloud = false;
         }
         spectrum.apply(uniforms, world);
@@ -453,7 +453,8 @@ public class SkyRenderer {
                 || (uniforms.terrainWetness > 0.015f) || (uniforms.hazeDensity > 0.005f) || (uniforms.manualSpectrum > 0.01f)
                 || (OptimPostPass.activePointLightCount > 0)
                 || (Math.max(uniforms.sunsetFactor, uniforms.duskFactor) > 0.02f && uniforms.nightFactor < 0.90f);
-            boolean needBlockLight = (uniforms.manualSpectrum > 0.01f && Math.max(uniforms.nightFactor, uniforms.twilightDark) > 0.01f);
+            boolean needBlockLight = (spectrum.waterMode != 2 && uniforms.manualSpectrum > 0.01f
+                && Math.max(Math.max(uniforms.nightFactor, uniforms.twilightDark), uniforms.mcVanillaNight) > 0.01f);
             if (needSurfaceMap) {
                 worldSurfaceMap.updateIfNeeded(frameCtx.world, frameCtx.camX, frameCtx.camY, frameCtx.camZ, needBlockLight, spectrum.waterMode != 2);
             }
