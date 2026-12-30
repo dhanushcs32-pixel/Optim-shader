@@ -23,6 +23,10 @@ public class OptimShaderClient implements ClientModInitializer {
         return openMenuKey != null && openMenuKey.matchesKey(keyCode, scanCode);
     }
 
+    public static String getMenuKeyLabel() {
+        return (openMenuKey != null) ? openMenuKey.getBoundKeyLocalizedText().getString() : "K";
+    }
+
     public static void prepareOverworldFog(ClientWorld world, net.minecraft.client.render.Camera camera, float tickDelta) {
         if (world != null && world.getRegistryKey() == World.OVERWORLD) {
             SKY_RENDERER.prepareOverworldFog(world, camera, tickDelta);
@@ -46,6 +50,9 @@ public class OptimShaderClient implements ClientModInitializer {
         ));
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (client.currentScreen == null && client.world != null) {
+                com.optim.shader.render.OptimConfig.enforceGraphicsCompatibility(client, SPECTRUM, true);
+            }
             while (openMenuKey.wasPressed()) {
                 if (client.player != null && client.world != null) {
                     client.setScreen(new SkySpectrumScreen(SPECTRUM));
@@ -53,7 +60,15 @@ public class OptimShaderClient implements ClientModInitializer {
             }
         });
 
+        ClientLifecycleEvents.CLIENT_STARTED.register(client -> {
+            com.optim.shader.render.OptimConfig.initIfNeeded(SPECTRUM);
+            com.optim.shader.render.OptimConfig.enforceGraphicsCompatibility(client, SPECTRUM, false);
+        });
+
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            if (client.currentScreen instanceof SkySpectrumScreen screen) {
+                screen.flushConfigIfDirty();
+            }
             try { SKY_RENDERER.destroy(); } catch (Throwable ignored) {}
         });
 

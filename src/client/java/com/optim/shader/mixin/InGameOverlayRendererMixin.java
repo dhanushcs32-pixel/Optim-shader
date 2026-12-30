@@ -20,8 +20,16 @@ public class InGameOverlayRendererMixin {
     private static void optim$cancelVanillaUnderwaterOverlay(MinecraftClient client, MatrixStack matrices, CallbackInfo ci) {
         if (client != null && client.world != null
                 && client.world.getRegistryKey() == World.OVERWORLD
-                && OptimShaderClient.SPECTRUM != null && OptimShaderClient.SPECTRUM.waterMode != 2) {
+                && OptimShaderClient.SPECTRUM != null && OptimShaderClient.SPECTRUM.waterMode != 2
+                && !MinecraftClient.isFabulousGraphicsOrBetter()) {
             ci.cancel();
         }
+    }
+
+    @Inject(method = "renderFireOverlay", at = @At("HEAD"), require = 0)
+    private static void optim$resetStateForFireOverlay(MinecraftClient client, MatrixStack matrices, CallbackInfo ci) {
+        com.mojang.blaze3d.systems.RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+        com.mojang.blaze3d.systems.RenderSystem.defaultBlendFunc();
+        com.mojang.blaze3d.systems.RenderSystem.disableScissor();
     }
 }

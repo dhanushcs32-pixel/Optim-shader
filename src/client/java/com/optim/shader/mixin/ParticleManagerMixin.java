@@ -43,13 +43,13 @@ public class ParticleManagerMixin {
                 RenderSystem.setShaderColor(Math.min(1.0f, r), Math.min(1.0f, g), Math.min(1.0f, b), 1.0f);
             }
         } else if (spec.activeRainStrength > 0.10f && dark > 0.15f) {
-            float rainDim = 1.0f - 0.36f * dark * Math.min(1.0f, spec.activeRainStrength);
+            float rainDim = 1.0f - 0.22f * dark * Math.min(1.0f, spec.activeRainStrength);
             float lift = lf * 0.35f;
             RenderSystem.setShaderColor(Math.min(1.0f, rainDim + lift), Math.min(1.0f, rainDim + lift), Math.min(1.0f, rainDim + lift), 1.0f);
         }
     }
 
-    @Inject(method = "renderParticles", at = @At("TAIL"), require = 0)
+    @Inject(method = "renderParticles", at = @At("RETURN"), require = 0)
     private void optim$resetParticleTint(
             LightmapTextureManager lightmapTextureManager, Camera camera, float tickDelta, CallbackInfo ci) {
         RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);

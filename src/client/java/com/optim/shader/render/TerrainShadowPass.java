@@ -223,7 +223,7 @@ public class TerrainShadowPass {
             || Math.abs(uniforms.sunDir.z - lastTerrSunZ) > 0.00005f;
         boolean needTerrShadowBake = (spectrum.terrainFxMode == 0) || (spectrum.waterMode != 2);
         int hmRev = surfaceMap.getRevision();
-        if (needTerrShadowBake && uniforms.stormDarken <= 0.92f) {
+        if (needTerrShadowBake && Math.max(uniforms.stormDarken, uniforms.rainMorph) <= 0.88f) {
             if (sunInDeadZone) {
                 if (!terrShadowClearedInDeadZone) {
                     GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, terrainShadowFbo);
@@ -283,6 +283,7 @@ public class TerrainShadowPass {
         lightingShader.setUniform1f("uTwilightDark", uniforms.twilightDark);
         lightingShader.setUniform1f("uNightFactor", uniforms.nightFactor);
         lightingShader.setUniform1f("uStormDarken", uniforms.stormDarken);
+        lightingShader.setUniform1f("uRainMorph", uniforms.rainMorph);
 
         lightingShader.setUniform2f("uShadowCenterXZ", shadowCenterX, shadowCenterZ);
         lightingShader.setUniform1f("uShadowSpan", SHADOW_SPAN);

@@ -41,7 +41,10 @@ public final class FrameContext {
     public int prevDrawFbo;
     public int prevReadFbo;
     public int prevVao;
+    public int prevProgram;
     public boolean prevScissorEnabled;
+    public final int[] prevScissorBox = new int[4];
+    public final int[] prevColorMask = new int[4];
     public final int[] viewport = new int[4];
     public final int[] savedMcTex2D = new int[3];
     private boolean hasCachedMats = false;
@@ -94,8 +97,11 @@ public final class FrameContext {
         prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
         prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
         prevVao     = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
+        prevProgram = GL11.glGetInteger(org.lwjgl.opengl.GL20.GL_CURRENT_PROGRAM);
         prevScissorEnabled = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+        GL11.glGetIntegerv(GL11.GL_SCISSOR_BOX, prevScissorBox);
         if (prevScissorEnabled) GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        GL11.glGetIntegerv(GL11.GL_COLOR_WRITEMASK, prevColorMask);
         GL11.glColorMask(true, true, true, true);
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
         for (int u = 0; u < 3; u++) {
@@ -117,7 +123,13 @@ public final class FrameContext {
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, savedMcTex2D[u]);
         }
         GL30.glBindVertexArray(prevVao);
-        if (prevScissorEnabled) GL11.glEnable(GL11.GL_SCISSOR_TEST);
+        GL11.glScissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
+        if (prevScissorEnabled) {
+            GL11.glEnable(GL11.GL_SCISSOR_TEST);
+        } else {
+            GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        }
+        GL11.glColorMask(prevColorMask[0] != 0, prevColorMask[1] != 0, prevColorMask[2] != 0, prevColorMask[3] != 0);
         RenderSystem.activeTexture(GL13.GL_TEXTURE0);
         RenderSystem.enableDepthTest();
         RenderSystem.depthMask(true);
@@ -126,6 +138,6 @@ public final class FrameContext {
         RenderSystem.disableBlend();
         RenderSystem.defaultBlendFunc();
         BufferRenderer.resetCurrentVertexBuffer();
-        GlStateManager._glUseProgram(0);
+        GlStateManager._glUseProgram(prevProgram);
     }
 }

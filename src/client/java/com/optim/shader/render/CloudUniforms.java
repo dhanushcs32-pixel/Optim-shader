@@ -58,6 +58,7 @@ public class CloudUniforms {
     public float rainMorph = 0.0f;
     public float mcVanillaNight = 0.0f;
     public float terrainWetness = 0.0f;
+    public float naturalWetness = 0.0f;
     public float stratusMist = 0.0f;
     public float lightningFlash = 0.0f;
     public float lightningBoltVis = 0.0f;
@@ -90,6 +91,7 @@ public class CloudUniforms {
         rainMorph = 0.0f;
         mcVanillaNight = 0.0f;
         terrainWetness = 0.0f;
+        naturalWetness = 0.0f;
         stratusMist = 0.0f;
         lightningFlash = 0.0f;
         lightningBoltVis = 0.0f;
@@ -221,6 +223,7 @@ public class CloudUniforms {
         shader.setUniform1f("uCloudAltLow", cloudAltLow);
         shader.setUniform1f("uCloudCoverage", cloudCoverage);
         shader.setUniform3f("uCloudWind", windOffsetX, 0.0f, windOffsetZ);
+        shader.setUniform2f("uWindDir", windDirX, windDirZ);
         shader.setUniform1i("uCloudGenus", cloudGenus);
         shader.setUniform1f("uTime", timeSec);
         shader.setUniform3f("uCloudScaleMeters", heroScaleMeters.x, heroScaleMeters.y, heroScaleMeters.z);

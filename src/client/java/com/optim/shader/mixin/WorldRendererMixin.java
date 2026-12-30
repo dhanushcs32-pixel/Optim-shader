@@ -45,6 +45,7 @@ public class WorldRendererMixin {
     ) {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc == null || mc.world == null || mc.world.getRegistryKey() != World.OVERWORLD) return;
+        if (mc.world.getRainGradient(tickDelta) <= 0.0f) return;
         SkySpectrumController spec = OptimShaderClient.SPECTRUM;
         if (spec == null || !spec.fogColorReady) return;
 
@@ -54,27 +55,37 @@ public class WorldRendererMixin {
         float df = spec.activeDuskFactor;
         float dark = Math.max(nf, td * 0.85f);
 
-        float r = 0.72f + 0.10f * sf + 0.04f * df;
-        float g = 0.78f - 0.06f * sf - 0.06f * df;
-        float b = 0.86f - 0.14f * sf + 0.02f * df;
+        net.minecraft.util.math.BlockPos camBp = net.minecraft.util.math.BlockPos.ofFloored(cameraX, cameraY, cameraZ);
+        boolean isSnowing = (mc.world.getBiome(camBp).value().getPrecipitation(camBp)
+            == net.minecraft.world.biome.Biome.Precipitation.SNOW);
 
-        // Smoothly dim raindrops into soft moonlit blue-slate at dusk & night
+        float r = isSnowing ? (0.96f + 0.04f * sf) : (0.72f + 0.10f * sf + 0.04f * df);
+        float g = isSnowing ? (0.97f - 0.04f * sf) : (0.78f - 0.06f * sf - 0.06f * df);
+        float b = isSnowing ? (1.00f - 0.08f * sf) : (0.86f - 0.14f * sf + 0.02f * df);
+
+        // Smoothly dim raindrops at dusk/night, and lift dark vanilla-night rain during manual daytime
         float dim;
+        float manualLift = 0.0f;
         if (!spec.syncWorldTime) {
             float manualDark = Math.max(dark - spec.activeVanillaNight * 0.85f, 0.0f);
             dim = 1.0f - 0.74f * manualDark;
+            manualLift = Math.max(spec.activeVanillaNight - dark, 0.0f);
         } else {
             dim = 1.0f - 0.18f * dark;
         }
+        float liftMul = 1.0f + manualLift * 1.45f;
+        float cap = (manualLift > 0.01f) ? 2.4f : 1.0f;
         float lf = spec.activeLightningFlash;
-        r = Math.min(1.0f, r * dim * (1.0f - 0.18f * nf) + lf * 0.55f);
-        g = Math.min(1.0f, g * dim * (1.0f - 0.06f * nf) + lf * 0.62f);
-        b = Math.min(1.0f, b * dim * (1.0f + 0.16f * nf) + lf * 0.78f);
-        float alpha = Math.min(0.88f, (0.72f - 0.24f * dark) + lf * 0.18f);
+        r = Math.min(cap, r * dim * liftMul * (1.0f - 0.18f * nf) + lf * 0.55f);
+        g = Math.min(cap, g * dim * liftMul * (1.0f - 0.06f * nf) + lf * 0.62f);
+        b = Math.min(cap, b * dim * liftMul * (1.0f + 0.16f * nf) + lf * 0.78f);
+        float alpha = isSnowing
+            ? Math.min(0.95f, (0.92f - 0.14f * dark) + lf * 0.12f)
+            : Math.min(0.88f, (0.72f - 0.24f * dark) + lf * 0.18f);
         RenderSystem.setShaderColor(r, g, b, alpha);
     }
 
-    @Inject(method = "renderWeather", at = @At("TAIL"))
+    @Inject(method = "renderWeather", at = @At("RETURN"))
     private void optim$tintWeatherEnd(
         LightmapTextureManager manager,
         float tickDelta,

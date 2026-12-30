@@ -36,6 +36,7 @@ public class SkyRenderer {
     private long lastFrameNanos = 0L;
     private double simTimeSec = 0.0;
     private float lastOverworldCamX = Float.NaN, lastOverworldCamY = Float.NaN, lastOverworldCamZ = Float.NaN;
+    private float lastCloudCamX = Float.NaN, lastCloudCamY = Float.NaN, lastCloudCamZ = Float.NaN;
     private boolean commonInitialized = false;
     private boolean pausedThisFrame = false;
 
@@ -105,6 +106,7 @@ public class SkyRenderer {
             optimWaterPass.ensureInit();
             radianceWetPass.ensureInit();
             optimPostPass.ensureInit();
+            OptimConfig.initIfNeeded(spectrum);
             commonInitialized = true;
         } finally {
             GL13.glActiveTexture(initPrevUnit);
@@ -191,7 +193,7 @@ public class SkyRenderer {
         return (float) Math.pow(clamp01(mapped), 1.0 / 2.2);
     }
 
-    private void syncHorizonFog(boolean isStratus) {
+    private void syncHorizonFog(float stratusMist) {
         float sd = Math.max(weatherSystem.stormDarken, weatherSystem.rainMorph);
         float nf = uniforms.nightFactor;
         float sf = uniforms.sunsetFactor;
@@ -216,14 +218,15 @@ public class SkyRenderer {
         r += (0.84f - r) * dayHumid;
         g += (0.89f - g) * dayHumid;
         b += (0.94f - b) * dayHumid;
-        if (isStratus) {
+        if (stratusMist > 0.005f) {
             float stTwi = 1.0f - 0.28f * td * (1.0f - nf * 0.70f);
             float mR = 0.64f * (1.0f - nf * 0.88f) * stTwi;
             float mG = 0.69f * (1.0f - nf * 0.88f) * stTwi;
             float mB = 0.75f * (1.0f - nf * 0.88f) * stTwi;
-            r += (mR - r) * 0.65f;
-            g += (mG - g) * 0.65f;
-            b += (mB - b) * 0.65f;
+            float stW = 0.65f * stratusMist;
+            r += (mR - r) * stW;
+            g += (mG - g) * stW;
+            b += (mB - b) * stW;
         }
         if (sd > 0.01f) {
             float warmTint = Math.max(sf, df) * (1.0f - nf * 0.90f);
@@ -249,8 +252,8 @@ public class SkyRenderer {
             srgbToAcesSrgb(b, exposure)
         );
         spectrum.activeLightningFlash = lf;
-        spectrum.activeRainStrength = Math.max(uniforms.rainMorph, weatherSystem.stormDarken);
-        float uwOvercast = clamp01(Math.max(sd, isStratus ? 0.78f : 0.0f));
+        spectrum.activeRainStrength = uniforms.rainMorph;
+        float uwOvercast = clamp01(Math.max(sd, stratusMist * 0.78f));
         float uwScale = (0.024f + 0.976f * (1.0f - Math.max(nf * 0.96f, td * 0.80f))) * (1.0f - 0.48f * sd);
         float uwBaseR = 0.005f + (0.028f - 0.005f) * sf + (0.022f - 0.005f) * df * 0.55f;
         float uwBaseG = 0.058f + (0.044f - 0.058f) * sf + (0.028f - 0.058f) * df * 0.55f;
@@ -362,6 +365,7 @@ public class SkyRenderer {
         uniforms.frontThunder     = weatherSystem.frontThunder;
         uniforms.rainMorph        = weatherSystem.rainMorph;
         uniforms.terrainWetness   = weatherSystem.terrainWetness;
+        uniforms.naturalWetness   = weatherSystem.naturalWetness;
         uniforms.lightningFlash   = weatherSystem.lightningFlash;
         uniforms.lightningBoltVis = weatherSystem.lightningBoltVis;
         uniforms.lightningSeed    = weatherSystem.lightningSeed;
@@ -369,13 +373,18 @@ public class SkyRenderer {
         uniforms.supercellActive  = weatherSystem.supercellActive;
         uniforms.supercellPos.set(weatherSystem.supercellX, weatherSystem.supercellY, weatherSystem.supercellZ);
         uniforms.supercellVariant = weatherSystem.supercellVariant;
-        boolean isStratus = (spectrum.cloudGenus == 4)
-            || (spectrum.cloudGenus == SkySpectrumController.GENUS_AUTO
-                && weatherSystem.lowGenus == 4
-                && weatherSystem.frontStrength < 0.25f
-                && weatherSystem.rainMorph < 0.20f);
-        uniforms.stratusMist = isStratus ? 1.0f : 0.0f;
-        syncHorizonFog(isStratus);
+        float stratusMist = 0.0f;
+        if (spectrum.cloudGenus == 4) {
+            stratusMist = 1.0f;
+        } else if (spectrum.cloudGenus == SkySpectrumController.GENUS_AUTO && weatherSystem.lowGenus == 4) {
+            float fFront = 1.0f - clamp01((weatherSystem.frontStrength - 0.12f) / 0.26f);
+            float fRain  = 1.0f - clamp01((weatherSystem.rainMorph - 0.08f) / 0.24f);
+            fFront = fFront * fFront * (3.0f - 2.0f * fFront);
+            fRain  = fRain * fRain * (3.0f - 2.0f * fRain);
+            stratusMist = fFront * fRain;
+        }
+        uniforms.stratusMist = stratusMist;
+        syncHorizonFog(stratusMist);
     }
 
     private boolean isSceneDepthValid(int sceneDepthTex) {
@@ -514,8 +523,13 @@ public class SkyRenderer {
 
             int writeCloudIdx = cloudPing;
             int readCloudIdx  = 1 - cloudPing;
+            boolean reusePausedCloud = useOffscreen && pausedThisFrame && hasPrevCloud
+                && lastWrittenCloudTex != 0
+                && !Float.isNaN(lastCloudCamX)
+                && lastCloudCamX == frameCtx.camX && lastCloudCamY == frameCtx.camY && lastCloudCamZ == frameCtx.camZ
+                && prevViewProjNoTrans.equals(frameCtx.viewProjNoTrans);
 
-            if (useOffscreen) {
+            if (useOffscreen && !reusePausedCloud) {
                 shader.bind();
                 shader.setUniform1i("uCloudWeatherMap", 0);
                 shader.setUniform1i("uSceneDepthTex", 1);
@@ -531,7 +545,7 @@ public class SkyRenderer {
                 shader.setUniformMatrix4f("uInvViewProj", frameCtx.invViewProj);
                 shader.setUniformMatrix4f("uInvProj", frameCtx.invProj);
                 shader.setUniform1f("uMinCloudY", minCloudY);
-                shader.setUniform1f("uTerrainWetness", uniforms.terrainWetness);
+                shader.setUniform1f("uTerrainWetness", uniforms.naturalWetness);
                 shader.setUniformMatrix4f("uPrevViewProjNoTrans", prevViewProjNoTrans);
                 shader.setUniform1i("uHasPrevCloud", hasPrevCloud ? 1 : 0);
                 shader.setUniform1i("uCloudFrameIdx", cloudFrameIdx);
@@ -565,17 +579,24 @@ public class SkyRenderer {
             RenderSystem.depthFunc(GL11.GL_LEQUAL);
             shader.bind();
             if (useOffscreen) {
+                shader.setUniform1i("uCloudBuffer2D", 8);
                 shader.setUniform1i("uHasPrevCloud", 0);
                 shader.setUniform1i("uHasSceneDepth", 0);
                 shader.setUniform3f("uViewportSize", (float) frameCtx.viewport[2], (float) frameCtx.viewport[3], 0.0f);
                 GL13.glActiveTexture(GL13.GL_TEXTURE8);
-                GL11.glBindTexture(GL11.GL_TEXTURE_2D, cloudTex[writeCloudIdx]);
+                int displayCloudTex = reusePausedCloud ? lastWrittenCloudTex : cloudTex[writeCloudIdx];
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, displayCloudTex);
                 shader.setUniform1i("uRenderPass", 1);
-                lastWrittenCloudTex = cloudTex[writeCloudIdx];
-                cloudPing = 1 - cloudPing;
-                if (!pausedThisFrame) cloudFrameIdx++;
-                prevViewProjNoTrans.set(frameCtx.viewProjNoTrans);
-                hasPrevCloud = true;
+                if (!reusePausedCloud) {
+                    lastWrittenCloudTex = cloudTex[writeCloudIdx];
+                    cloudPing = 1 - cloudPing;
+                    if (!pausedThisFrame) cloudFrameIdx++;
+                    prevViewProjNoTrans.set(frameCtx.viewProjNoTrans);
+                    lastCloudCamX = frameCtx.camX;
+                    lastCloudCamY = frameCtx.camY;
+                    lastCloudCamZ = frameCtx.camZ;
+                    hasPrevCloud = true;
+                }
             } else {
                 shader.setUniform1i("uCloudWeatherMap", 0);
                 shader.setUniform1i("uSceneDepthTex", 1);
@@ -591,7 +612,7 @@ public class SkyRenderer {
                 shader.setUniformMatrix4f("uInvViewProj", frameCtx.invViewProj);
                 shader.setUniformMatrix4f("uInvProj", frameCtx.invProj);
                 shader.setUniform1f("uMinCloudY", minCloudY);
-                shader.setUniform1f("uTerrainWetness", uniforms.terrainWetness);
+                shader.setUniform1f("uTerrainWetness", uniforms.naturalWetness);
                 shader.setUniformMatrix4f("uPrevViewProjNoTrans", prevViewProjNoTrans);
                 shader.setUniform1i("uHasPrevCloud", 0);
                 shader.setUniform1i("uCloudFrameIdx", cloudFrameIdx);
@@ -640,7 +661,7 @@ public class SkyRenderer {
                 || (frameCtx.isOverworld && Math.max(uniforms.sunsetFactor, uniforms.duskFactor) > 0.02f && uniforms.nightFactor < 0.90f)
                 || (frameCtx.isOverworld && uniforms.lightningFlash > 0.005f)
                 || needCloudFg;
-            optimWaterPass.captureOpaqueSnapshot(frameCtx, spectrum, needRadianceSnap);
+            optimWaterPass.captureOpaqueSnapshot(frameCtx, spectrum, uniforms.terrainWetness, needRadianceSnap);
             radianceWetPass.renderAfterEntities(
                 frameCtx,
                 uniforms,

@@ -21,20 +21,31 @@ public class SkySpectrumScreen extends Screen {
     private int cardX, cardY, cardW, cardH;
     private int funX, funY, funW, funH;
     private boolean draggingFunnel = false;
+    private boolean configDirty = false;
 
     private FloatSlider timeSlider;
     private FloatSlider moodSlider;
     private ButtonWidget playBtn;
     private ButtonWidget syncBtn;
     private ButtonWidget genusBtn;
+    private ButtonWidget stormBtn;
+    private boolean lastUiPlay = false;
+    private boolean lastUiSync = true;
+    private boolean lastUiStorm = false;
+    private int lastUiGenus = -1;
 
     private void syncToggleLabels() {
         if (playBtn != null) playBtn.setMessage(Text.literal(controller.playCycle ? "Pause" : "Play"));
         if (syncBtn != null) syncBtn.setMessage(Text.literal("Sync:" + (controller.syncWorldTime ? "ON" : "OFF")));
+        if (stormBtn != null) stormBtn.setMessage(Text.literal("Stm:" + (controller.testStormFront ? "ON" : "OFF")));
         if (genusBtn != null) {
             String[] names = SkySpectrumController.GENUS_NAMES;
             genusBtn.setMessage(Text.literal(names[controller.cloudGenus % names.length]));
         }
+        lastUiPlay = controller.playCycle;
+        lastUiSync = controller.syncWorldTime;
+        lastUiStorm = controller.testStormFront;
+        lastUiGenus = controller.cloudGenus;
     }
 
     private static final int FUNNEL_COLS = 58;
@@ -55,9 +66,11 @@ public class SkySpectrumScreen extends Screen {
         playBtn = null;
         syncBtn = null;
         genusBtn = null;
+        stormBtn = null;
 
+        boolean isFabulous = net.minecraft.client.MinecraftClient.isFabulousGraphicsOrBetter() && controller.waterMode != 2;
         cardW = 248;
-        cardH = creativeMode ? 266 : 76;
+        cardH = (creativeMode ? 266 : 76) + (isFabulous ? 12 : 0);
         cardX = (this.width - cardW) / 2;
         cardY = Math.max(8, (this.height - cardH) / 2);
 
@@ -71,7 +84,7 @@ public class SkySpectrumScreen extends Screen {
                 x, y, innerW, 14,
                 controller.crepuscularRays,
                 v -> String.format("Crepuscular Rays         %.2f", v),
-                v -> controller.crepuscularRays = (float) v
+                v -> { controller.crepuscularRays = (float) v; controller.savedCrepuscularRays = (float) v; configDirty = true; }
             ));
             y += 18;
 
@@ -79,19 +92,19 @@ public class SkySpectrumScreen extends Screen {
             int ex = x;
             addDrawableChild(ButtonWidget.builder(
                 Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van"))),
-                btn -> { controller.cycleWaterMode(); btn.setMessage(Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van")))); }
+                btn -> { controller.cycleWaterMode(); configDirty = true; com.optim.shader.render.OptimConfig.enforceGraphicsCompatibility(this.client, controller, false); btn.setMessage(Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van")))); }
             ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
             addDrawableChild(ButtonWidget.builder(
                 Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off"))),
-                btn -> { controller.cycleTerrainFx(); btn.setMessage(Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off")))); }
+                btn -> { controller.cycleTerrainFx(); configDirty = true; btn.setMessage(Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off")))); }
             ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
             addDrawableChild(ButtonWidget.builder(
                 Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF")),
-                btn -> { controller.cycleGiMode(); btn.setMessage(Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF"))); }
+                btn -> { controller.cycleGiMode(); configDirty = true; btn.setMessage(Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF"))); }
             ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
             addDrawableChild(ButtonWidget.builder(
                 Text.literal("Res:" + controller.getCloudResLabel()),
-                btn -> { controller.cycleCloudRes(); btn.setMessage(Text.literal("Res:" + controller.getCloudResLabel())); }
+                btn -> { controller.cycleCloudRes(); configDirty = true; btn.setMessage(Text.literal("Res:" + controller.getCloudResLabel())); }
             ).dimensions(ex, y, innerW - (ex - x), 15).build());
             return;
         }
@@ -184,7 +197,7 @@ public class SkySpectrumScreen extends Screen {
             x, y, innerW, 14,
             controller.crepuscularRays,
             v -> String.format("Crepuscular Rays         %.2f", v),
-            v -> controller.crepuscularRays = (float) v
+            v -> { controller.crepuscularRays = (float) v; controller.savedCrepuscularRays = (float) v; configDirty = true; }
         ));
         y += 18;
 
@@ -212,6 +225,9 @@ public class SkySpectrumScreen extends Screen {
             Text.literal(names[controller.cloudGenus % names.length]),
             btn -> {
                 controller.cloudGenus = (controller.cloudGenus + 1) % names.length;
+                if (controller.cloudGenus != SkySpectrumController.GENUS_AUTO) {
+                    controller.testStormFront = false;
+                }
                 controller.notifySpectrumEdited();
                 syncToggleLabels();
             }
@@ -219,23 +235,18 @@ public class SkySpectrumScreen extends Screen {
         syncBtn = addDrawableChild(ButtonWidget.builder(
             Text.literal("Sync:" + (controller.syncWorldTime ? "ON" : "OFF")),
             btn -> {
-                controller.syncWorldTime = !controller.syncWorldTime;
-                if (controller.syncWorldTime) {
-                    controller.stopPlayCycle();
-                    controller.customMood = false;
-                }
-                controller.notifySpectrumEdited();
+                controller.setSyncWorldTime(!controller.syncWorldTime, this.client != null ? this.client.world : null);
                 syncToggleLabels();
             }
         ).dimensions(x + gW + 3, y, syW, 15).build());
-        addDrawableChild(ButtonWidget.builder(
+        stormBtn = addDrawableChild(ButtonWidget.builder(
             Text.literal("Stm:" + (controller.testStormFront ? "ON" : "OFF")),
             btn -> {
                 controller.toggleTestStormFront();
-                btn.setMessage(Text.literal("Stm:" + (controller.testStormFront ? "ON" : "OFF")));
                 syncToggleLabels();
             }
         ).dimensions(x + gW + syW + 6, y, stW, 15).build());
+        syncToggleLabels();
         y += 17;
 
         // Compact Engine Controls Row 2: Water | FX | GI | Wet | Res
@@ -243,15 +254,15 @@ public class SkySpectrumScreen extends Screen {
         int ex = x;
         addDrawableChild(ButtonWidget.builder(
             Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van"))),
-            btn -> { controller.cycleWaterMode(); btn.setMessage(Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van")))); }
+            btn -> { controller.cycleWaterMode(); configDirty = true; com.optim.shader.render.OptimConfig.enforceGraphicsCompatibility(this.client, controller, false); btn.setMessage(Text.literal("W:" + (controller.waterMode == 0 ? "SSR" : (controller.waterMode == 1 ? "Fst" : "Van")))); }
         ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
         addDrawableChild(ButtonWidget.builder(
             Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off"))),
-            btn -> { controller.cycleTerrainFx(); btn.setMessage(Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off")))); }
+            btn -> { controller.cycleTerrainFx(); configDirty = true; btn.setMessage(Text.literal("FX:" + (controller.terrainFxMode == 0 ? "All" : (controller.terrainFxMode == 1 ? "Cld" : "Off")))); }
         ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
         addDrawableChild(ButtonWidget.builder(
             Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF")),
-            btn -> { controller.cycleGiMode(); btn.setMessage(Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF"))); }
+            btn -> { controller.cycleGiMode(); configDirty = true; btn.setMessage(Text.literal("GI:" + (controller.giMode != 0 ? "ON" : "OFF"))); }
         ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
         addDrawableChild(ButtonWidget.builder(
             Text.literal("Wt:" + (controller.wetMode == 1 ? "ON" : (controller.wetMode == 2 ? "OFF" : "Aut"))),
@@ -259,7 +270,7 @@ public class SkySpectrumScreen extends Screen {
         ).dimensions(ex, y, eW, 15).build()); ex += eW + 3;
         addDrawableChild(ButtonWidget.builder(
             Text.literal(controller.getCloudResLabel()),
-            btn -> { controller.cycleCloudRes(); btn.setMessage(Text.literal(controller.getCloudResLabel())); }
+            btn -> { controller.cycleCloudRes(); configDirty = true; btn.setMessage(Text.literal(controller.getCloudResLabel())); }
         ).dimensions(ex, y, innerW - (ex - x), 15).build());
     }
 
@@ -332,15 +343,20 @@ public class SkySpectrumScreen extends Screen {
         context.fill(cardX - 1, cardY - 1, cardX + cardW + 1, cardY + cardH + 1, 0xCC2A3A52);
         context.fill(cardX, cardY, cardX + cardW, cardY + cardH, 0xE20C111A);
 
+        String keyLabel = com.optim.shader.OptimShaderClient.getMenuKeyLabel();
+        if (net.minecraft.client.MinecraftClient.isFabulousGraphicsOrBetter() && controller.waterMode != 2) {
+            context.drawTextWithShadow(this.textRenderer, Text.literal("Switching Fabulous! -> Fancy for water"), cardX + 8, cardY + cardH - 12, 0xFFFFC864);
+        }
+
         if (!creativeMode) {
-            context.drawTextWithShadow(this.textRenderer, Text.literal("Optim Shader Settings (K)"), cardX + 8, cardY + 8, 0xFFFFFF);
+            context.drawTextWithShadow(this.textRenderer, Text.literal("Optim Shader Settings (" + keyLabel + ")"), cardX + 8, cardY + 8, 0xFFFFFF);
             context.drawTextWithShadow(this.textRenderer, Text.literal("Creative unlocks Sky Picker & Reroll"), cardX + 8, cardY + 21, 0x8BA6C6);
             super.render(context, mouseX, mouseY, delta);
             return;
         }
 
         // Title + Subtitle (Regime + Wind direction)
-        context.drawTextWithShadow(this.textRenderer, Text.literal("Sky Spectrum (K)"), cardX + 8, cardY + 8, 0xFFFFFF);
+        context.drawTextWithShadow(this.textRenderer, Text.literal("Sky Spectrum (" + keyLabel + ")"), cardX + 8, cardY + 8, 0xFFFFFF);
         String regime = (controller.cloudGenus == SkySpectrumController.GENUS_AUTO)
             ? controller.activeRegimeName
             : SkySpectrumController.GENUS_NAMES[controller.cloudGenus % SkySpectrumController.GENUS_NAMES.length];
@@ -410,8 +426,25 @@ public class SkySpectrumScreen extends Screen {
         if (controller.syncWorldTime && !controller.customMood && moodSlider != null) {
             moodSlider.syncExternal(controller.spectrumMood);
         }
+        if (lastUiPlay != controller.playCycle || lastUiSync != controller.syncWorldTime
+                || lastUiStorm != controller.testStormFront || lastUiGenus != controller.cloudGenus) {
+            syncToggleLabels();
+        }
 
         super.render(context, mouseX, mouseY, delta);
+    }
+
+    public void flushConfigIfDirty() {
+        if (configDirty) {
+            configDirty = false;
+            com.optim.shader.render.OptimConfig.saveFrom(controller, true);
+        }
+    }
+
+    @Override
+    public void removed() {
+        flushConfigIfDirty();
+        super.removed();
     }
 
     @Override

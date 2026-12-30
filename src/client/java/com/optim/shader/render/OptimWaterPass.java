@@ -61,6 +61,7 @@ public class OptimWaterPass {
     public boolean isReadyToRender(SkySpectrumController spectrum, Camera camera) {
         return opaqueCaptured
             && spectrum.waterMode != 2
+            && !MinecraftClient.isFabulousGraphicsOrBetter()
             && camera.getSubmersionType() != CameraSubmersionType.LAVA
             && camera.getSubmersionType() != CameraSubmersionType.POWDER_SNOW;
     }
@@ -220,10 +221,11 @@ public class OptimWaterPass {
         }
     }
 
-    public void captureOpaqueSnapshot(FrameContext fc, SkySpectrumController spectrum, boolean forceCapture) {
+    public void captureOpaqueSnapshot(FrameContext fc, SkySpectrumController spectrum, float terrainWetness, boolean forceCapture) {
         opaqueCaptured = false;
         opaqueColorLit = false;
-        if (!forceCapture && spectrum.waterMode == 2 && spectrum.giMode == 0 && spectrum.wetMode == 2 && spectrum.hazeDensity <= 0.005f && spectrum.syncWorldTime) return;
+        boolean waterEnabled = (spectrum.waterMode != 2) && !MinecraftClient.isFabulousGraphicsOrBetter();
+        if (!forceCapture && !waterEnabled && spectrum.giMode == 0 && terrainWetness <= 0.015f && spectrum.hazeDensity <= 0.005f && spectrum.syncWorldTime) return;
         if (fc.camera.getSubmersionType() == CameraSubmersionType.LAVA || fc.camera.getSubmersionType() == CameraSubmersionType.POWDER_SNOW) return;
 
         int srcDepth = MinecraftClient.getInstance().getFramebuffer().getDepthAttachment();
@@ -380,6 +382,7 @@ public class OptimWaterPass {
             waterShader.setUniform1f("uNightFactor", uniforms.nightFactor);
             waterShader.setUniform1f("uStormDarken", uniforms.stormDarken);
             waterShader.setUniform1f("uRainMorph", uniforms.rainMorph);
+            waterShader.setUniform1i("uAllowRainRipples", (spectrum.wetMode != 2) ? 1 : 0);
             waterShader.setUniform1f("uStratusMist", uniforms.stratusMist);
             waterShader.setUniform1f("uLightningFlash", uniforms.lightningFlash);
             waterShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());

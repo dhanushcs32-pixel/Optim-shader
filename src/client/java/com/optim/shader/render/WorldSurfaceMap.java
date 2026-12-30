@@ -38,7 +38,7 @@ public final class WorldSurfaceMap {
     private int waterMapTex = 0;
 
     private final float[] hmGrid = new float[RES * RES * 4];
-    private final float[] wmGrid = new float[RES * RES * 2];
+    private final float[] wmGrid = new float[RES * RES * 4];
     private final short[] mbGrid = new short[RES * RES];
     private FloatBuffer uploadHmBuf = null;
     private FloatBuffer uploadWmBuf = null;
@@ -49,8 +49,14 @@ public final class WorldSurfaceMap {
     private float centerX = Float.NaN;
     private float centerZ = Float.NaN;
     private int lastSnapY = Integer.MIN_VALUE;
+    private int lastCaveSnapY = Integer.MIN_VALUE;
+    private long lastMoveNanos = 0L;
     private int originTexX = 0;
     private int originTexZ = 0;
+    private int biomeCacheCx = Integer.MIN_VALUE;
+    private int biomeCacheCz = Integer.MIN_VALUE;
+    private final byte[] biomeRainCache = new byte[16];
+    private final short[] biomeRainCacheY = new short[16];
 
     private boolean hadUnloaded = false;
     private boolean lastNeedBlockLight = false;
@@ -67,9 +73,9 @@ public final class WorldSurfaceMap {
     public void ensureInit() {
         if (heightmapTex != 0) return;
         uploadHmBuf = MemoryUtil.memAllocFloat(RES * RES * 4);
-        uploadWmBuf = MemoryUtil.memAllocFloat(RES * RES * 2);
+        uploadWmBuf = MemoryUtil.memAllocFloat(RES * RES * 4);
         heightmapTex = GlUtils.createTex2D(GL30.GL_RGBA16F, GL11.GL_RGBA, GL11.GL_FLOAT, RES, RES, GL11.GL_NEAREST, GL11.GL_REPEAT);
-        waterMapTex  = GlUtils.createTex2D(GL30.GL_RG16F,   GL30.GL_RG,   GL11.GL_FLOAT, RES, RES, GL11.GL_NEAREST, GL11.GL_REPEAT);
+        waterMapTex  = GlUtils.createTex2D(GL30.GL_RGBA16F, GL11.GL_RGBA, GL11.GL_FLOAT, RES, RES, GL11.GL_NEAREST, GL11.GL_REPEAT);
     }
 
     private static int getLoadedLimitBlocks() {
@@ -97,6 +103,30 @@ public final class WorldSurfaceMap {
         return mask;
     }
 
+    private float sampleBiomeRainCached(WorldChunk chunk, int wx, int wz, int lx, int lz, int rainY) {
+        int cx = wx >> 4;
+        int cz = wz >> 4;
+        if (cx != biomeCacheCx || cz != biomeCacheCz) {
+            biomeCacheCx = cx;
+            biomeCacheCz = cz;
+            java.util.Arrays.fill(biomeRainCache, (byte) 0);
+        }
+        int q = ((lz >> 2) << 2) | (lx >> 2);
+        byte cached = biomeRainCache[q];
+        if (cached != 0 && Math.abs(rainY - biomeRainCacheY[q]) <= 3) {
+            return (cached == 2) ? 1.0f : 0.0f;
+        }
+        net.minecraft.world.biome.Biome biome = chunk.getBiomeForNoiseGen(lx >> 2, rainY >> 2, lz >> 2).value();
+        boolean isRain = false;
+        if (biome.hasPrecipitation()) {
+            mutablePos.set(wx, rainY, wz);
+            isRain = (biome.getPrecipitation(mutablePos) == net.minecraft.world.biome.Biome.Precipitation.RAIN);
+        }
+        biomeRainCache[q] = (byte) (isRain ? 2 : 1);
+        biomeRainCacheY[q] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, rainY));
+        return isRain ? 1.0f : 0.0f;
+    }
+
     private boolean sampleColumn(
             ClientWorld world, WorldChunk chunk, int wx, int wz,
             int seaLevel, int bottomY, int bottomSec, int snapY,
@@ -104,7 +134,7 @@ public final class WorldSurfaceMap {
             int caveWaterMask, int caveMinSec, int caveMaxSec, int caveMinY, int caveMaxY,
             int tx, int tz) {
         int hDst = (tz * RES + tx) * 4;
-        int wDst = (tz * RES + tx) * 2;
+        int wDst = (tz * RES + tx) * 4;
 
         float solidTopY = (float) bottomY;
         float occTopY = DRY;
@@ -121,6 +151,8 @@ public final class WorldSurfaceMap {
             return writeUnloaded(tx, tz);
         }
         mbGrid[tz * RES + tx] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, mb));
+        float rainTopY = (float) (mb + 1);
+        float biomeRain = sampleBiomeRainCached(chunk, wx, wz, lx, lz, Math.max(bottomY, mb + 1));
         {
             ChunkSection[] colSecs = chunk.getSectionArray();
             int y = Math.max(bottomY, mb);
@@ -180,8 +212,10 @@ public final class WorldSurfaceMap {
                 int by0 = waterTopBlockY - 1;
                 int minScanY0 = Math.max(bottomY, waterTopBlockY - 48);
                 while (by0 >= minScanY0) {
-                    mutablePos.set(wx, by0, wz);
-                    if (!chunk.getFluidState(mutablePos).isIn(FluidTags.WATER)) break;
+                    int bIdx = (by0 >> 4) - bottomSec;
+                    if (bIdx < 0 || bIdx >= colSecs.length) break;
+                    ChunkSection bcs = colSecs[bIdx];
+                    if (bcs == null || bcs.isEmpty() || !bcs.getBlockState(lx, by0 & 15, lz).getFluidState().isIn(FluidTags.WATER)) break;
                     by0--;
                 }
                 waterBotY = (by0 < minScanY0 && minScanY0 > bottomY) ? (float) bottomY : (float) (by0 + 1);
@@ -232,8 +266,10 @@ public final class WorldSurfaceMap {
                 int by = waterTopBlockY - 1;
                 int minScanY = Math.max(bottomY, waterTopBlockY - 48);
                 while (by >= minScanY) {
-                    mutablePos.set(wx, by, wz);
-                    if (!chunk.getFluidState(mutablePos).isIn(FluidTags.WATER)) break;
+                    int bIdx = (by >> 4) - bottomSec;
+                    if (bIdx < 0 || bIdx >= colSecs.length) break;
+                    ChunkSection bcs = colSecs[bIdx];
+                    if (bcs == null || bcs.isEmpty() || !bcs.getBlockState(lx, by & 15, lz).getFluidState().isIn(FluidTags.WATER)) break;
                     by--;
                 }
                 waterBotY = (by < minScanY && minScanY > bottomY) ? (float) bottomY : (float) (by + 1);
@@ -248,7 +284,8 @@ public final class WorldSurfaceMap {
 
         boolean hmChanged = (hmGrid[hDst] != solidTopY) || (hmGrid[hDst + 1] != blNorm)
             || (hmGrid[hDst + 2] != occTopY) || (hmGrid[hDst + 3] != surfaceTag);
-        boolean wmChanged = (wmGrid[wDst] != waterTopY) || (wmGrid[wDst + 1] != waterBotY);
+        boolean wmChanged = (wmGrid[wDst] != waterTopY) || (wmGrid[wDst + 1] != waterBotY)
+            || (wmGrid[wDst + 2] != rainTopY) || (wmGrid[wDst + 3] != biomeRain);
 
         hmGrid[hDst]     = solidTopY;
         hmGrid[hDst + 1] = blNorm;
@@ -256,15 +293,17 @@ public final class WorldSurfaceMap {
         hmGrid[hDst + 3] = surfaceTag;
         wmGrid[wDst]     = waterTopY;
         wmGrid[wDst + 1] = waterBotY;
+        wmGrid[wDst + 2] = rainTopY;
+        wmGrid[wDst + 3] = biomeRain;
         return hmChanged || wmChanged;
     }
 
     private boolean writeUnloaded(int tx, int tz) {
         int hDst = (tz * RES + tx) * 4;
-        int wDst = (tz * RES + tx) * 2;
+        int wDst = (tz * RES + tx) * 4;
         boolean changed = (hmGrid[hDst] != UNLOADED) || (wmGrid[wDst] != UNLOADED);
         hmGrid[hDst] = UNLOADED; hmGrid[hDst + 1] = 0.0f; hmGrid[hDst + 2] = UNLOADED; hmGrid[hDst + 3] = 0.0f;
-        wmGrid[wDst] = UNLOADED; wmGrid[wDst + 1] = UNLOADED;
+        wmGrid[wDst] = UNLOADED; wmGrid[wDst + 1] = UNLOADED; wmGrid[wDst + 2] = UNLOADED; wmGrid[wDst + 3] = 0.0f;
         mbGrid[tz * RES + tx] = (short) -2000;
         return changed;
     }
@@ -330,12 +369,12 @@ public final class WorldSurfaceMap {
         uploadWmBuf.clear();
         if (rx0 == 0 && rw == RES) {
             uploadHmBuf.put(hmGrid, rz0 * RES * 4, rh * RES * 4);
-            uploadWmBuf.put(wmGrid, rz0 * RES * 2, rh * RES * 2);
+            uploadWmBuf.put(wmGrid, rz0 * RES * 4, rh * RES * 4);
         } else {
             for (int row = 0; row < rh; row++) {
                 int base = (rz0 + row) * RES + rx0;
                 uploadHmBuf.put(hmGrid, base * 4, rw * 4);
-                uploadWmBuf.put(wmGrid, base * 2, rw * 2);
+                uploadWmBuf.put(wmGrid, base * 4, rw * 4);
             }
         }
         uploadHmBuf.flip();
@@ -343,7 +382,7 @@ public final class WorldSurfaceMap {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, heightmapTex);
         GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, rx0, rz0, rw, rh, GL11.GL_RGBA, GL11.GL_FLOAT, uploadHmBuf);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, waterMapTex);
-        GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, rx0, rz0, rw, rh, GL30.GL_RG, GL11.GL_FLOAT, uploadWmBuf);
+        GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, rx0, rz0, rw, rh, GL11.GL_RGBA, GL11.GL_FLOAT, uploadWmBuf);
     }
 
     private void uploadWrappedRectBound(int wx0, int wz0, int w, int h) {
@@ -400,8 +439,8 @@ public final class WorldSurfaceMap {
                         int cIdx = tz * RES + tx;
                         if (hmGrid[cIdx * 4 + 3] > 1.5f) {
                             float prevSolid = hmGrid[cIdx * 4];
-                            float prevWTop = wmGrid[cIdx * 2];
-                            float prevWBot = wmGrid[cIdx * 2 + 1];
+                            float prevWTop = wmGrid[cIdx * 4];
+                            float prevWBot = wmGrid[cIdx * 4 + 1];
                             if (prevWTop >= prevSolid + 0.50f && prevWTop <= prevSolid + 0.90f
                                     && (prevWBot <= bottomY || snapY >= (int) prevWBot - 1)) {
                                 continue;
@@ -448,10 +487,11 @@ public final class WorldSurfaceMap {
         if (!worldChanged) {
             float dx = snapX - centerX;
             float dz = snapZ - centerZ;
-            moved = (dx * dx + dz * dz >= 144.0f);
+            float d2 = dx * dx + dz * dz;
+            moved = (d2 >= 1600.0f) || (d2 >= 256.0f && (now - lastMoveNanos) >= 180_000_000L);
         }
         boolean modeUpgrade    = !worldChanged && ((needBlockLight && !lastNeedBlockLight) || (scanWater && !lastScanWater));
-        boolean verticalShift  = !worldChanged && scanWater && lastSnapY != Integer.MIN_VALUE && Math.abs(snapY - lastSnapY) >= 8;
+        boolean verticalShift  = !worldChanged && scanWater && lastCaveSnapY != Integer.MIN_VALUE && Math.abs(snapY - lastCaveSnapY) >= 8;
         boolean retryUnloaded  = !worldChanged && hadUnloaded && (now - lastUpdateNanos) > 250_000_000L;
         MinecraftClient mcW = MinecraftClient.getInstance();
         boolean paused = (mcW != null && mcW.isPaused());
@@ -467,18 +507,19 @@ public final class WorldSurfaceMap {
 
         if (verticalShift && !moved && !worldChanged && !modeUpgrade && !fullRefresh) {
             lastSnapY = snapY;
+            lastCaveSnapY = snapY;
             lastLocalNanos = now;
-            int wx0 = Math.max(startX, snapX - CAVE_WATER_RAD);
-            int wz0 = Math.max(startZ, snapZ - CAVE_WATER_RAD);
-            int wx1 = Math.min(startX + RES - 1, snapX + CAVE_WATER_RAD);
-            int wz1 = Math.min(startZ + RES - 1, snapZ + CAVE_WATER_RAD);
-            int rw = wx1 - wx0 + 1;
-            int rh = wz1 - wz0 + 1;
-            if (rw > 0 && rh > 0 && scanWorldRect(world, wx0, wz0, rw, rh, snapX, snapY, snapZ, loadedLimit, seaLevel, bottomY, needBlockLight, scanWater, unloadedFlag)) {
-                uploadWrappedRect(wx0, wz0, rw, rh);
-                markRevised();
+            int prevActiveV = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+            GL13.glActiveTexture(GL13.GL_TEXTURE9);
+            int prevTex9V = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            try (GlUnpackGuard ignored = new GlUnpackGuard(4)) {
+                if (refreshCaveWaterNearBound(world, snapX, snapY, snapZ, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, seaLevel, bottomY, needBlockLight)) {
+                    markRevised();
+                }
+            } finally {
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex9V);
+                GL13.glActiveTexture(prevActiveV);
             }
-            if (unloadedFlag[0]) hadUnloaded = true;
             return;
         }
         if (localRefresh) {
@@ -517,7 +558,9 @@ public final class WorldSurfaceMap {
             int prevActive = -1, prevTex9 = 0;
             GlUnpackGuard guard = null;
             boolean anyUploaded = false;
+            int scannedChunks = 0;
             try {
+                outerRetry:
                 for (int cz = cz0; cz <= cz1; cz++) {
                     int cWz0 = Math.max(minWz, cz << 4);
                     int cWz1 = Math.min(maxWz, (cz << 4) + 15);
@@ -569,6 +612,10 @@ public final class WorldSurfaceMap {
                         }
                         uploadWrappedRectBound(cWx0, cWz0, rw, rh);
                         anyUploaded = true;
+                        if (++scannedChunks >= 8) {
+                            stillUnloaded = true;
+                            break outerRetry;
+                        }
                     }
                 }
             } finally {
@@ -579,6 +626,7 @@ public final class WorldSurfaceMap {
                 }
             }
             hadUnloaded = stillUnloaded;
+            if (stillUnloaded && anyUploaded) lastUpdateNanos = now - 150_000_000L;
             if (anyUploaded) markRevised();
             return;
         }
@@ -594,7 +642,11 @@ public final class WorldSurfaceMap {
         int oldStartZ = startZ;
         int oldSnapX = (oldStartX == Integer.MIN_VALUE) ? Integer.MIN_VALUE : (oldStartX + HALF);
         int oldSnapZ = (oldStartZ == Integer.MIN_VALUE) ? Integer.MIN_VALUE : (oldStartZ + HALF);
-        int oldSnapY = lastSnapY;
+        int oldCaveSnapY = lastCaveSnapY;
+        if (worldChanged) {
+            biomeCacheCx = Integer.MIN_VALUE;
+            oldCaveSnapY = Integer.MIN_VALUE;
+        }
 
         lastWorld = world;
         startX = newStartX;
@@ -606,6 +658,7 @@ public final class WorldSurfaceMap {
         originTexZ = Math.floorMod(newStartZ, RES);
         lastUpdateNanos = now;
         lastLocalNanos = now;
+        lastMoveNanos = now;
         lastNeedBlockLight = needBlockLight;
         lastScanWater = scanWater;
 
@@ -614,6 +667,7 @@ public final class WorldSurfaceMap {
         int prevTex9 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         try (GlUnpackGuard ignored = new GlUnpackGuard(4)) {
             if (!doIncremental) {
+                lastCaveSnapY = snapY;
                 lastFullNanos = now;
                 scanWorldRect(world, newStartX, newStartZ, RES, RES, snapX, snapY, snapZ, loadedLimit, seaLevel, bottomY, needBlockLight, scanWater, unloadedFlag);
                 hadUnloaded = unloadedFlag[0];
@@ -639,7 +693,10 @@ public final class WorldSurfaceMap {
                 }
             }
             if (scanWater) {
-                refreshCaveWaterNearBound(world, snapX, snapY, snapZ, oldSnapX, oldSnapY, oldSnapZ, seaLevel, bottomY, needBlockLight);
+                boolean caveYChanged = (oldCaveSnapY == Integer.MIN_VALUE || Math.abs(snapY - oldCaveSnapY) >= 8);
+                int effCaveY = caveYChanged ? snapY : oldCaveSnapY;
+                if (caveYChanged) lastCaveSnapY = snapY;
+                refreshCaveWaterNearBound(world, snapX, effCaveY, snapZ, caveYChanged ? Integer.MIN_VALUE : oldSnapX, effCaveY, oldSnapZ, seaLevel, bottomY, needBlockLight);
             }
             if (unloadedFlag[0]) hadUnloaded = true;
             markRevised();

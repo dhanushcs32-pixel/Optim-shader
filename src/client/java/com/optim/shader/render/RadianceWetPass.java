@@ -317,6 +317,7 @@ public class RadianceWetPass {
                         && ensurePointLightFbos(fullW, fullH, fc.prevDrawFbo, fc.prevReadFbo)) {
                     RenderSystem.disableDepthTest();
                     GpuPassProfiler.begin(GpuPassProfiler.Pass.POINT_LIGHT);
+                    try {
                     int plPad = 4;
                     int plSx0 = Math.max(0, (int) Math.floor(lightBoundsArr[0] * plW) - plPad);
                     int plSy0 = Math.max(0, (int) Math.floor(lightBoundsArr[1] * plH) - plPad);
@@ -372,9 +373,11 @@ public class RadianceWetPass {
                     pointLightBlurShader.setUniform4fv("uLightBounds", lightBoundsArr);
                     GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
                     pointLightBlurShader.unbind();
-                    GL11.glDisable(GL11.GL_SCISSOR_TEST);
-                    GpuPassProfiler.end();
                     hasPointLightTex = true;
+                    } finally {
+                        GL11.glDisable(GL11.GL_SCISSOR_TEST);
+                        GpuPassProfiler.end();
+                    }
                 }
             }
             fc.restoreFboAndViewport();
@@ -403,6 +406,7 @@ public class RadianceWetPass {
             GL13.glActiveTexture(GL13.GL_TEXTURE8); GL11.glBindTexture(GL11.GL_TEXTURE_2D, (isOverworld && terrainShadowPass.getCloudShadowTex() != 0) ? terrainShadowPass.getCloudShadowTex() : dummy2D);
             GL13.glActiveTexture(GL13.GL_TEXTURE9); GL11.glBindTexture(GL11.GL_TEXTURE_2D, (isOverworld && surfaceMap.getHeightmapTex() != 0) ? surfaceMap.getHeightmapTex() : dummy2D);
             GL13.glActiveTexture(GL13.GL_TEXTURE10); GL11.glBindTexture(GL11.GL_TEXTURE_2D, hasPointLightTex ? plBlurTex : dummy2D);
+            GL13.glActiveTexture(GL13.GL_TEXTURE11); GL11.glBindTexture(GL11.GL_TEXTURE_2D, (isOverworld && surfaceMap.getWaterMapTex() != 0) ? surfaceMap.getWaterMapTex() : dummy2D);
 
             compositeShader.bind();
             compositeShader.setUniform1i("uCloudWeatherMap", 0);
@@ -420,6 +424,7 @@ public class RadianceWetPass {
             compositeShader.setUniform1f("uMinCloudY", minCloudY);
             compositeShader.setUniform1i("uCloudShadowMap", 8);
             compositeShader.setUniform1i("uWorldHeightmap", 9);
+            compositeShader.setUniform1i("uWaterHeightmap", 11);
 
             compositeShader.setUniformMatrix4f("uProj", fc.projMat);
             compositeShader.setUniform2f("uDepthLin", fc.depthLinA, fc.depthLinB);
@@ -466,11 +471,12 @@ public class RadianceWetPass {
             compositeShader.setUniform1f("uRainMorph", uniforms.rainMorph);
             compositeShader.setUniform1f("uStratusMist", isOverworld ? uniforms.stratusMist : 0.0f);
             compositeShader.setUniform1f("uTerrainWetness", uniforms.terrainWetness);
+            compositeShader.setUniform1i("uForceWet", (isOverworld && spectrum.wetMode == 1) ? 1 : 0);
             compositeShader.setUniform1f("uLightningFlash", isOverworld ? uniforms.lightningFlash : 0.0f);
             compositeShader.setUniform1i("uGiEnabled", doGi ? 1 : 0);
             compositeShader.setUniform1i("uIsNether", isNether ? 1 : 0);
             compositeShader.setUniform1i("uIsEnd", isEnd ? 1 : 0);
-            compositeShader.setUniform1i("uWaterPassActive", (isOverworld && spectrum.waterMode != 2) ? 1 : 0);
+            compositeShader.setUniform1i("uWaterPassActive", (isOverworld && spectrum.waterMode != 2 && !net.minecraft.client.MinecraftClient.isFabulousGraphicsOrBetter()) ? 1 : 0);
             compositeShader.setUniform3f("uNetherFogCol", spectrum.activeNetherFogColor.x, spectrum.activeNetherFogColor.y, spectrum.activeNetherFogColor.z);
             compositeShader.setUniform1f("uFogStart", RenderSystem.getShaderFogStart());
             compositeShader.setUniform1f("uFogEnd", Math.max(RenderSystem.getShaderFogEnd(), 4.0f));
@@ -488,7 +494,7 @@ public class RadianceWetPass {
             compositeShader.unbind();
             compositedLastFrame = true;
         } finally {
-            for (int u = 10; u >= 3; u--) {
+            for (int u = 11; u >= 3; u--) {
                 GL13.glActiveTexture(GL13.GL_TEXTURE0 + u);
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
             }

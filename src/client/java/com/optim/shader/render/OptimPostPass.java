@@ -145,6 +145,8 @@ public class OptimPostPass {
         String path = Registries.BLOCK.getId(block).getPath();
         if (path.contains("end_portal") || path.contains("end_gateway") || path.contains("spawner")) {
             spec = NO_LIGHT;
+        } else if (path.equals("lava_cauldron")) {
+            spec = new LightSpec(1.00f, 0.38f, 0.06f, 6.2f, 0.82f, 0.72f, 0.96f, 1, false, false);
         } else if (path.contains("lava")) {
             spec = new LightSpec(1.00f, 0.36f, 0.06f, 7.6f, 0.88f, 0.50f, 0.96f, 2, false, true);
         } else if (path.contains("soul_")) {
@@ -296,11 +298,11 @@ public class OptimPostPass {
         MinecraftClient mcScan = MinecraftClient.getInstance();
         boolean scanPaused = (mcScan != null && mcScan.isPaused());
         long scanElapsed = nowScanN - lastLightScanNanos;
-        boolean movedOrTurned = (dx * dx + dy * dy + dz * dz > 2.25) || (dyaw > 18.0f) || (dpitch > 18.0f);
+        boolean movedOrTurned = (dx * dx + dy * dy + dz * dz > 6.25) || (dyaw > 22.0f) || (dpitch > 22.0f);
         boolean needRescan = (world != lastLightWorld)
             || (lastLightScanNanos == 0L)
-            || (!scanPaused && scanElapsed >= 200_000_000L)
-            || (!scanPaused && movedOrTurned && scanElapsed >= 100_000_000L);
+            || (!scanPaused && scanElapsed >= 250_000_000L)
+            || (!scanPaused && movedOrTurned && scanElapsed >= 180_000_000L);
 
         double yawRad = Math.toRadians(yaw);
         double pitchRad = Math.toRadians(camera.getPitch());
@@ -350,7 +352,10 @@ public class OptimPostPass {
                         if (Math.abs(secY - camSecY) > secRadY) continue;
                         ChunkSection sec = sections[sIdx];
                         if (sec == null || sec.isEmpty()) continue;
-                        if (!sec.hasAny(st -> st.getLuminance() >= 10)) continue;
+                        if (!sec.hasAny(st -> {
+                            int lum = st.getLuminance();
+                            return lum >= 10 || (lum >= 3 && (st.isIn(net.minecraft.registry.tag.BlockTags.CANDLES) || st.isIn(net.minecraft.registry.tag.BlockTags.CANDLE_CAKES)));
+                        })) continue;
 
                         int baseY = secY << 4;
                         for (int ly = 0; ly < 16; ly++) {
@@ -364,7 +369,9 @@ public class OptimPostPass {
                                 if (dyz2 > maxDist2) continue;
                                 for (int lx = 0; lx < 16; lx++) {
                                     BlockState st = sec.getBlockState(lx, ly, lz);
-                                    if (st.getLuminance() < 10) continue;
+                                    int lum = st.getLuminance();
+                                    boolean isLitCandle = (lum >= 3 && lum < 12 && (st.isIn(net.minecraft.registry.tag.BlockTags.CANDLES) || st.isIn(net.minecraft.registry.tag.BlockTags.CANDLE_CAKES)));
+                                    if (lum < 10 && !isLitCandle) continue;
 
                                     float wx = baseX + lx + 0.5f;
                                     float ddx = wx - (float) cam.x;
@@ -380,6 +387,11 @@ public class OptimPostPass {
                                     float yOff = spec.yOff;
                                     float r = spec.r, g = spec.g, b = spec.b;
                                     float radius = spec.radius, intensity = spec.intensity;
+                                    if (isLitCandle) {
+                                        float frac = lum / 12.0f;
+                                        radius *= (0.72f + 0.28f * frac);
+                                        intensity *= (0.45f + 0.55f * frac);
+                                    }
                                     float clearance = spec.clearance;
                                     int kind = spec.kind;
                                     boolean hasHalo = spec.hasHalo;
@@ -1022,6 +1034,7 @@ public class OptimPostPass {
         if (visCount > 0 && hasStandaloneDepth && haloFbo != 0
                 && lightBoundsArr[2] > lightBoundsArr[0] && lightBoundsArr[3] > lightBoundsArr[1]) {
             GpuPassProfiler.begin(GpuPassProfiler.Pass.POST_HALO);
+            try {
             int hPad = 4;
             int hSx0 = Math.max(0, (int) Math.floor(lightBoundsArr[0] * haloW) - hPad);
             int hSy0 = Math.max(0, (int) Math.floor(lightBoundsArr[1] * haloH) - hPad);
@@ -1052,9 +1065,11 @@ public class OptimPostPass {
             haloShader.setUniform4fv("uPointLightScreen", visScreen);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
             haloShader.unbind();
-            GL11.glDisable(GL11.GL_SCISSOR_TEST);
-            GpuPassProfiler.end();
             hasHaloTex = true;
+            } finally {
+                GL11.glDisable(GL11.GL_SCISSOR_TEST);
+                GpuPassProfiler.end();
+            }
         }
 
         fc.restoreFboAndViewport();

@@ -89,6 +89,7 @@ public class CloudWeatherSystem {
     public float frontThunder = 0.0f;
     public float rainMorph = 0.0f;
     public float terrainWetness = 0.0f;
+    public float naturalWetness = 0.0f;
     public float lightningFlash = 0.0f;
     public float lightningBoltVis = 0.0f;
     public float lightningSeed = 0.0f;
@@ -117,6 +118,7 @@ public class CloudWeatherSystem {
     private float testFrontElapsed = 0.0f;
     private boolean supercellPlaced = false;
     private int lastManualGenus = SkySpectrumController.GENUS_AUTO;
+    private float lastCloudCoverage = Float.NaN;
     private final int[] spCountdownBuf = new int[2];
 
     private void resetForNewWorld() {
@@ -130,6 +132,7 @@ public class CloudWeatherSystem {
         rainMorph = 0.0f;
         stormDarken = 0.0f;
         terrainWetness = 0.0f;
+        naturalWetness = 0.0f;
         lightningFlash = 0.0f;
         lightningBoltVis = 0.0f;
         lightningAge = 99.0f;
@@ -138,6 +141,7 @@ public class CloudWeatherSystem {
         lastLightningEntityId = Integer.MIN_VALUE;
         prevTestFront = false;
         testFrontElapsed = 0.0f;
+        lastCloudCoverage = Float.NaN;
     }
 
     public void update(ClientWorld world, float tickDelta, SkySpectrumController spectrum, float camX, float camY, float camZ, float camYaw, java.util.List<LightningEntity> lightningEntities) {
@@ -160,6 +164,8 @@ public class CloudWeatherSystem {
         // Manual single-genus inspection mode (0..10)
         if (spectrum.cloudGenus != SkySpectrumController.GENUS_AUTO) {
             int g = spectrum.cloudGenus;
+            spectrum.testStormFront = false;
+            prevTestFront = false;
             activeRegimeName = SkySpectrumController.GENUS_NAMES[Math.max(0, Math.min(g, SkySpectrumController.GENUS_NAMES.length - 1))];
             spectrum.activeRegimeName = activeRegimeName;
             frontLead = -14000.0f;
@@ -251,7 +257,7 @@ public class CloudWeatherSystem {
             float frac = Math.min(testFrontElapsed / 45.0f, 1.0f);
             frontLead = FRONT_START_M + (FRONT_FULL_M - FRONT_START_M) * frac;
             frontStrength = smoothstep(0.0f, 0.08f, frac);
-            rainMorph = smoothstep(0.35f, 0.85f, frac) * 0.65f;
+            rainMorph = smoothstep(0.50f, 0.90f, frac) * 0.85f;
             frontThunder = 0.35f;
             targetSupercell = 1.0f;
             displayStatus = (frontLead < 0.0f)
@@ -332,6 +338,8 @@ public class CloudWeatherSystem {
 
         float covBias = (spectrum.cloudCoverage - 0.55f) * 0.45f;
         float targetCov = Math.max(0.0f, Math.min(0.96f, base.lowCov + covBias));
+        boolean covChanged = !Float.isNaN(lastCloudCoverage) && Math.abs(spectrum.cloudCoverage - lastCloudCoverage) > 1e-4f;
+        lastCloudCoverage = spectrum.cloudCoverage;
 
         float frontOverheadDark = Math.max(
             smoothstep(-3200.0f, 3200.0f, frontLead) * frontStrength,
@@ -340,7 +348,7 @@ public class CloudWeatherSystem {
         targetDarken = Math.max(targetDarken, frontOverheadDark);
 
         lowAlt      += (base.lowAlt   - lowAlt)      * k;
-        lowCov      += (targetCov     - lowCov)      * k;
+        lowCov      += (targetCov     - lowCov)      * ((rerolled || covChanged) ? 1.0f : k);
         midAlt      += (base.midAlt   - midAlt)      * k;
         midOp       += (base.midOp    - midOp)       * k;
         highAlt     += (base.highAlt  - highAlt)     * k;
@@ -430,16 +438,20 @@ public class CloudWeatherSystem {
             : 0.0f;
     }
     private void updateTerrainWetness(ClientWorld world, float tickDelta, SkySpectrumController spectrum, float dt) {
+        float liveRain = (world != null) ? world.getRainGradient(tickDelta) : 0.0f;
+        float natTarget = Math.max(liveRain, rainMorph);
+        float natRate = (natTarget > naturalWetness) ? 0.140f : 0.045f;
+        naturalWetness += (natTarget - naturalWetness) * (1.0f - (float) Math.exp(-dt * natRate));
+
         float targetWet;
         if (spectrum.wetMode == 1) {
             targetWet = 1.0f;
         } else if (spectrum.wetMode == 2) {
             targetWet = 0.0f;
         } else {
-            float liveRain = (world != null) ? world.getRainGradient(tickDelta) : 0.0f;
-            targetWet = Math.max(liveRain, Math.max(rainMorph, spectrum.testStormFront ? 0.85f : 0.0f));
+            targetWet = natTarget;
         }
-        float wetRate = (targetWet > terrainWetness) ? 0.085f : 0.140f;
+        float wetRate = (targetWet > terrainWetness) ? 0.140f : 0.045f;
         if (spectrum.wetMode != 0) wetRate = 1.2f;
         terrainWetness += (targetWet - terrainWetness) * (1.0f - (float) Math.exp(-dt * wetRate));
     }

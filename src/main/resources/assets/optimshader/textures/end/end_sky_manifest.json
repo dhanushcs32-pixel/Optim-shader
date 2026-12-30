@@ -1,0 +1,178 @@
+[
+  {
+    "file": "statue_of_liberty.png",
+    "dx": -0.184842,
+    "dy": 0.109941,
+    "dz": -0.976599,
+    "spanXDeg": 4.5,
+    "spanYDeg": 4.5,
+    "rollDeg": 34.0,
+    "gain": 1.05,
+    "occlude": true
+  },
+  {
+    "file": "running_chicken.png",
+    "dx": -0.143824,
+    "dy": 0.063331,
+    "dz": -0.987575,
+    "spanXDeg": 4.5,
+    "spanYDeg": 4.0,
+    "rollDeg": 34.0,
+    "gain": 1.05,
+    "occlude": true
+  },
+  {
+    "file": "ngc3199_wr18.png",
+    "dx": -0.295981,
+    "dy": 0.17859,
+    "dz": -0.93835,
+    "spanXDeg": 3.0,
+    "spanYDeg": 2.5,
+    "rollDeg": 34.0,
+    "gain": 1.05,
+    "occlude": true
+  },
+  {
+    "file": "ngc3603.png",
+    "dx": -0.178655,
+    "dy": 0.109978,
+    "dz": -0.977746,
+    "spanXDeg": 0.85,
+    "spanYDeg": 0.85,
+    "rollDeg": 34.0,
+    "gain": 1.1,
+    "occlude": true
+  },
+  {
+    "file": "westerlund2.png",
+    "dx": -0.278298,
+    "dy": 0.181399,
+    "dz": -0.94321,
+    "spanXDeg": 0.95,
+    "spanYDeg": 0.75,
+    "rollDeg": 34.0,
+    "gain": 1.1,
+    "occlude": true
+  },
+  {
+    "file": "lagoon_trifid.png",
+    "dx": 0.726489,
+    "dy": -0.513179,
+    "dz": -0.457014,
+    "spanXDeg": 2.6,
+    "spanYDeg": 1.9,
+    "rollDeg": 34.0,
+    "gain": 1.08,
+    "occlude": true
+  },
+  {
+    "file": "eagle_m16.png",
+    "dx": 0.801497,
+    "dy": -0.523986,
+    "dz": -0.288169,
+    "spanXDeg": 1.2,
+    "spanYDeg": 1.2,
+    "rollDeg": 34.0,
+    "gain": 1.1,
+    "occlude": true
+  },
+  {
+    "file": "omega_m17.png",
+    "dx": 0.77876,
+    "dy": -0.539806,
+    "dz": -0.319598,
+    "spanXDeg": 1.2,
+    "spanYDeg": 1.2,
+    "rollDeg": 34.0,
+    "gain": 1.1,
+    "occlude": true
+  },
+  {
+    "file": "catspaw_lobster.png",
+    "dx": 0.629137,
+    "dy": -0.408569,
+    "dz": -0.661255,
+    "spanXDeg": 2.6,
+    "spanYDeg": 1.9,
+    "rollDeg": 34.0,
+    "gain": 1.05,
+    "occlude": true
+  },
+  {
+    "file": "orion_m42.png",
+    "dx": -0.96508,
+    "dy": 0.250296,
+    "dz": 0.077286,
+    "spanXDeg": 1.8,
+    "spanYDeg": 1.8,
+    "rollDeg": 34.0,
+    "gain": 1.12,
+    "occlude": true
+  },
+  {
+    "file": "rosette_ngc2237.png",
+    "dx": -0.842071,
+    "dy": 0.523784,
+    "dz": 0.128709,
+    "spanXDeg": 1.7,
+    "spanYDeg": 1.7,
+    "rollDeg": 34.0,
+    "gain": 1.08,
+    "occlude": true
+  },
+  {
+    "file": "vela_snr.png",
+    "dx": -0.561984,
+    "dy": 0.309629,
+    "dz": -0.76701,
+    "spanXDeg": 3.5,
+    "spanYDeg": 3.5,
+    "rollDeg": 34.0,
+    "gain": 0.82,
+    "occlude": false
+  },
+  {
+    "file": "lmc_detail.png",
+    "dx": -0.577953,
+    "dy": -0.265353,
+    "dz": -0.771724,
+    "spanXDeg": 11.0,
+    "spanYDeg": 10.0,
+    "rollDeg": 34.0,
+    "gain": 0.95,
+    "occlude": false
+  },
+  {
+    "file": "smc_detail.png",
+    "dx": -0.399869,
+    "dy": -0.572726,
+    "dz": -0.715604,
+    "spanXDeg": 5.2,
+    "spanYDeg": 4.0,
+    "rollDeg": 34.0,
+    "gain": 0.92,
+    "occlude": false
+  },
+  {
+    "file": "centaurus_a.png",
+    "dx": 0.264765,
+    "dy": 0.222073,
+    "dz": -0.938394,
+    "spanXDeg": 0.7,
+    "spanYDeg": 0.7,
+    "rollDeg": 34.0,
+    "gain": 1.1,
+    "occlude": false
+  },
+  {
+    "file": "andromeda_m31.png",
+    "dx": -0.17223,
+    "dy": -0.327868,
+    "dz": 0.928892,
+    "spanXDeg": 3.4,
+    "spanYDeg": 1.7,
+    "rollDeg": 34.0,
+    "gain": 1.05,
+    "occlude": false
+  }
+]
